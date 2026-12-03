@@ -34,8 +34,7 @@ pub struct Config {
     pub follow_new_sessions: bool,
     /// List plugin actions as rows the bar can run.
     pub actions: bool,
-    /// `"list"`, the flat alt-tab order, or `"tree"`: rows grouped under
-    /// their workspace.
+    /// `"list"` (flat), `"tree"` (grouped), or `"switcher"` (grouped pages).
     pub layout: &'static str,
 }
 
@@ -110,7 +109,11 @@ impl Config {
             select_current: get("select_current").map(|v| v.is_true()).unwrap_or(false),
             follow_new_sessions: get("follow_new_sessions").map(|v| v.is_true()).unwrap_or(false),
             actions,
-            layout: if get("layout").and_then(|v| v.as_str()) == Some("tree") { "tree" } else { "list" },
+            layout: match get("layout").and_then(Value::as_str) {
+                Some("tree") => "tree",
+                Some("switcher") => "switcher",
+                _ => "list",
+            },
         }
     }
 
@@ -145,7 +148,14 @@ impl Config {
         available_width >= 92
     }
 
+    pub fn is_switcher(&self) -> bool {
+        self.layout == "switcher"
+    }
+
     pub fn wants_workspaces(&self, workspace_count: usize) -> bool {
+        if self.is_switcher() {
+            return true;
+        }
         // The tree is headed by its workspaces.
         if self.layout == "tree" {
             return workspace_count > 1;

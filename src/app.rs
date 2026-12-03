@@ -6,7 +6,10 @@ use crate::config::Config;
 use crate::fuzzy::{match_prepared, split_query, Match, Term};
 use crate::fxhash::FxHashMap;
 use crate::icons;
-use crate::items::{build_action_items, build_items, build_pane_items, Item, KIND_ACTION, KIND_AGENT, KIND_PANE, KIND_SPACE, KIND_TAB, PLATFORM};
+use crate::items::{
+    build_action_items, build_items, build_pane_items, build_switcher_items, build_terminal_items, Item, KIND_ACTION,
+    KIND_AGENT, KIND_PANE, KIND_SPACE, KIND_TAB, PLATFORM,
+};
 use crate::keys::{Event, KeyDecoder, MouseKind};
 use crate::mru::Recents;
 use crate::paint::Painter;
@@ -23,6 +26,7 @@ use std::time::Instant;
 /// The filters, in `tab` order. "action" only exists with the action rows,
 /// so it stays last: without them, `tab` cycles through the rest.
 pub const SCOPES: &[&str] = &["all", "agent", "pane", "tab", "blocked", "action"];
+const SWITCHER_PAGES: &[&str] = &["agent", "pane"];
 
 fn scope_sigil(text: &str) -> Option<&'static str> {
     Some(match text {
@@ -161,12 +165,12 @@ impl Pool {
             Value::Str(text) => pystr::len(text),
             _ => 0,
         };
-        let mut items = build_items(snapshot);
+        let mut items = if config.is_switcher() { build_switcher_items(snapshot) } else { build_items(snapshot) };
         if !config.wants_workspaces(workspace_count) {
             items.retain(|item| item.kind != KIND_SPACE);
         }
         let item_count = items.len();
-        items.extend(build_pane_items(snapshot));
+        items.extend(if config.is_switcher() { build_terminal_items(snapshot) } else { build_pane_items(snapshot) });
         Pool { workspace_count, items, item_count }
     }
 }
@@ -221,7 +225,7 @@ impl Bar {
     pub fn new(client: HerdrClient, config: Config, recents: Recents, mut theme: Theme) -> Bar {
         theme.agent_icons = icons::enabled(&config.agent_icons);
         let preview = config.preview_starts_on();
-        let scope = config.scope;
+        let scope = if config.is_switcher() { SWITCHER_PAGES[0] } else { config.scope };
         Bar {
             client,
             config,
@@ -359,7 +363,9 @@ impl Bar {
                 Some(key) => !self.rows.iter().any(|row| &self.pool[row.item].key == key),
                 None => self.selected == 0,
             };
-            if lost {
+            let on_heading = self.config.is_switcher()
+                && self.rows.get(self.selected).is_some_and(|row| row.tree == Tree::Header);
+            if lost || (keep_key.is_none() && on_heading) {
                 keep_key = None;
                 self.selected = preferred.and_then(|item| self.rows.iter().position(|row| row.item == item)).unwrap_or(0);
             }
@@ -371,7 +377,7 @@ impl Bar {
     }
 
     fn tree_layout(&self) -> bool {
-        self.config.layout == "tree" && self.scope != "action"
+        self.config.is_switcher() || (self.config.layout == "tree" && self.scope != "action")
     }
 
     /// `rows` grouped under their workspaces, with how many headings were
@@ -446,7 +452,8 @@ impl Bar {
         if let Some(keep) = keep_key.filter(|k| !k.is_empty()) {
             match self.rows.iter().position(|row| self.pool[row.item].key == keep) {
                 Some(index) => self.selected = index,
-                None => self.selected = 0,
+                None if !self.config.is_switcher() => self.selected = 0,
+                None => {}
             }
         }
         self.selected = if self.rows.is_empty() { 0 } else { self.selected.min(self.rows.len() - 1) };
@@ -567,12 +574,16 @@ impl Bar {
         if self.rows.is_empty() {
             return;
         }
-        let count = self.rows.len() as isize;
-        let mut target = self.selected as isize + delta;
-        if wrap && delta.abs() == 1 {
-            target = target.rem_euclid(count);
+        if self.config.is_switcher() {
+            let targets: Vec<usize> = self.rows.iter()
+                .enumerate()
+                .filter_map(|(index, row)| (row.tree != Tree::Header).then_some(index))
+                .collect();
+            let position = targets.binary_search(&self.selected).unwrap_or(0) as isize;
+            self.selected = targets[move_index(position, delta, targets.len(), wrap)];
+        } else {
+            self.selected = move_index(self.selected as isize, delta, self.rows.len(), wrap);
         }
-        self.selected = target.clamp(0, count - 1) as usize;
         self.dirty = true;
     }
 
@@ -587,7 +598,9 @@ impl Bar {
 
     /// The filters `tab` cycles through.
     fn scopes(&self) -> &'static [&'static str] {
-        if self.config.actions {
+        if self.config.is_switcher() {
+            SWITCHER_PAGES
+        } else if self.config.actions {
             SCOPES
         } else {
             &SCOPES[..SCOPES.len() - 1]
@@ -599,6 +612,10 @@ impl Bar {
         let index = scopes.iter().position(|s| *s == self.scope).unwrap_or(0) as isize;
         self.scope = scopes[(index + step).rem_euclid(scopes.len() as isize) as usize];
         self.selected = 0;
+        if self.config.is_switcher() {
+            self.offset = 0;
+            self.preview_pending = None;
+        }
         self.rebuild(None);
     }
 
@@ -610,7 +627,7 @@ impl Bar {
         if text.is_empty() || (self.query.is_empty() && pystr::strip(&text).is_empty()) {
             return;
         }
-        if self.query.is_empty() && char_len(&text) == 1 {
+        if !self.config.is_switcher() && self.query.is_empty() && char_len(&text) == 1 {
             if let Some(scope) = scope_sigil(&text).filter(|scope| self.scopes().contains(scope)) {
                 // A leading sigil is a filter, not a character: "@" scopes the
                 // list to agents instead of searching for a literal at sign.
@@ -627,6 +644,9 @@ impl Bar {
 
     fn backspace(&mut self) {
         if self.query.is_empty() {
+            if self.config.is_switcher() {
+                return;
+            }
             if self.scope != "all" {
                 self.scope = "all";
                 self.rebuild(None);
@@ -691,7 +711,9 @@ impl Bar {
             }
             "ctrl+u" => {
                 // Start over: the filter the bar opened with, not necessarily all.
-                self.scope = self.config.scope;
+                if !self.config.is_switcher() {
+                    self.scope = self.config.scope;
+                }
                 self.set_query(String::new(), None);
             }
             "ctrl+w" => self.delete_word(),
@@ -936,7 +958,8 @@ impl Bar {
             return None;
         }
         let target = self.offset as i128 + row_index;
-        if target >= self.rows.len() as i128 {
+        let row = self.rows.get(target as usize)?;
+        if self.config.is_switcher() && row.tree == Tree::Header {
             return None;
         }
         if target == self.selected as i128 {
@@ -1054,20 +1077,31 @@ impl Bar {
 
     /// The rows of one frame at this size, before painting.
     fn compose(&mut self, width: isize, height: isize) -> Vec<String> {
-        let preview_on = self.preview_enabled && self.config.fits_preview((width - 2).max(0), self.preview_chosen);
-        self.preview_showing = preview_on;
-        let layout = compute_layout(width, height, preview_on);
+        let switcher = self.config.is_switcher();
+        let preview_on = self.preview_enabled
+            && (switcher || self.config.fits_preview((width - 2).max(0), self.preview_chosen));
+        let layout = if switcher {
+            render::compute_switcher_layout(width, height, preview_on)
+        } else {
+            compute_layout(width, height, preview_on)
+        };
+        self.preview_showing = if switcher { layout.preview_width != 0 } else { preview_on };
         self.list_top = layout.list_top;
         self.list_height = layout.list_height;
         self.scroll_into_view(layout.list_height);
 
         let mut rows: Vec<String> = Vec::new();
-        let chip = scope_chip(self.scope);
-        let placeholder = match (self.config.actions, layout.inner_width >= 62) {
-            (false, true) => PLACEHOLDER,
-            (false, false) => PLACEHOLDER_SHORT,
-            (true, true) => PLACEHOLDER_ACTIONS,
-            (true, false) => PLACEHOLDER_ACTIONS_SHORT,
+        let (chip, placeholder) = if switcher {
+            let chip = if layout.rules { "" } else { self.switcher_page_name() };
+            (chip, "Search this page…")
+        } else {
+            let placeholder = match (self.config.actions, layout.inner_width >= 62) {
+                (false, true) => PLACEHOLDER,
+                (false, false) => PLACEHOLDER_SHORT,
+                (true, true) => PLACEHOLDER_ACTIONS,
+                (true, false) => PLACEHOLDER_ACTIONS_SHORT,
+            };
+            (scope_chip(self.scope), placeholder)
         };
         if let Some((_, old_title)) = &self.pending_rename {
             rows.push(format!(
@@ -1089,7 +1123,12 @@ impl Bar {
             ));
         }
         if layout.rules {
-            rows.push(format!(" {}", render::render_rule(&self.theme, layout.inner_width)));
+            let divider = if switcher {
+                render::render_switcher_tabs(&self.theme, layout.inner_width, self.scope == "agent")
+            } else {
+                render::render_rule(&self.theme, layout.inner_width)
+            };
+            rows.push(format!(" {}", divider));
         }
 
         let selected = if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) };
@@ -1145,13 +1184,29 @@ impl Bar {
         } else if selected >= offset + height {
             offset = selected - height + 1;
         }
+        if self.config.is_switcher()
+            && height > 1
+            && offset == selected
+            && selected > 0
+            && self.rows[selected as usize - 1].tree == Tree::Header
+        {
+            offset -= 1;
+        }
         self.offset = offset.min((self.rows.len() as isize - height).max(0)).max(0) as usize;
+    }
+
+    fn switcher_page_name(&self) -> &'static str {
+        if self.scope == "agent" { "Agents" } else { "Terminals" }
     }
 
     fn list_rows(&mut self, layout: &Layout) -> Vec<String> {
         if self.rows.is_empty() {
-            let filter = if self.scope != "all" { scope_chip(self.scope) } else { "" };
-            let empty = render::render_empty_state(&self.theme, layout.list_width, &self.query, !self.items().is_empty(), filter);
+            let empty = if self.config.is_switcher() {
+                render::render_switcher_empty(&self.theme, layout.list_width, &self.query, self.switcher_page_name())
+            } else {
+                let filter = if self.scope != "all" { scope_chip(self.scope) } else { "" };
+                render::render_empty_state(&self.theme, layout.list_width, &self.query, !self.items().is_empty(), filter)
+            };
             let top = ((layout.list_height - empty.len() as isize).max(0) / 2) as usize;
             let mut out = vec![String::new(); top];
             out.extend(empty);
@@ -1199,6 +1254,11 @@ impl Bar {
         }
         if self.pending_rename.is_some() {
             return render::render_footer(&self.theme, width, &[("⏎", "save"), ("esc", "keep"), ("^u", "clear")], "renaming");
+        }
+        if self.config.is_switcher() {
+            let hints = [("⇥", "switch page"), ("↑↓", "move"), ("⏎", "jump"), ("^o", "preview"), ("esc", "quit")];
+            let shown = self.rows.len() - self.tree_headers;
+            return render::render_footer(&self.theme, width, &hints, &shown.to_string());
         }
         let close_key = if self.backspace_closes() { "⌫" } else { "⌦" };
         let runs = !self.rows.is_empty() && self.selected_item().kind == KIND_ACTION;
@@ -1340,6 +1400,16 @@ impl Bar {
             deadline = deadline.min(self.status_until);
         }
         (deadline - now).max(0.01)
+    }
+}
+
+fn move_index(position: isize, delta: isize, count: usize, wrap: bool) -> usize {
+    let count = count as isize;
+    let target = position + delta;
+    if wrap && delta.abs() == 1 {
+        target.rem_euclid(count) as usize
+    } else {
+        target.clamp(0, count - 1) as usize
     }
 }
 
@@ -1960,6 +2030,104 @@ mod tests {
             }
         }
         assert!(open.is_none(), "last group left open");
+    }
+
+    #[cfg(unix)]
+    fn switcher_bar() -> T {
+        let snapshot = pyjson::loads(r#"{
+            "workspaces": [
+                {"workspace_id": "w1", "label": "Mercury", "active_tab_id": "w1:t1"},
+                {"workspace_id": "w2", "label": "Venus", "active_tab_id": "w2:t1", "worktree": {"branch": "hotfix"}}
+            ],
+            "tabs": [
+                {"workspace_id": "w1", "tab_id": "w1:t1", "label": "Manually named", "number": 1},
+                {"workspace_id": "w2", "tab_id": "w2:t1", "label": "Operations", "number": 1}
+            ],
+            "panes": [
+                {"pane_id": "w1:p1", "tab_id": "w1:t1", "label": "Named agent pane"},
+                {"pane_id": "w1:p2", "tab_id": "w1:t1", "terminal_title_stripped": "Queue logs"},
+                {"pane_id": "w2:p1", "tab_id": "w2:t1"},
+                {"pane_id": "w2:p2", "tab_id": "w2:t1", "cwd": "/src/project"}
+            ],
+            "agents": [
+                {"agent": "pi", "pane_id": "w1:p1", "tab_id": "w1:t1", "tokens": {"thread_title": "Fix queue timeout"}},
+                {"agent": "codex", "pane_id": "w2:p2", "tab_id": "w2:t1", "terminal_title_stripped": "Deploy hotfix | project"}
+            ]
+        }"#).unwrap();
+        let config = config_of(&[("layout", Value::str("switcher")), ("running_time", Value::Bool(false))]);
+        bar_with(snapshot, config, Recents::new(None))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_pages_group_session_titles_and_unnamed_panes() {
+        let mut t = switcher_bar();
+        assert_well_formed(&t.bar);
+        assert_eq!(titles(&t.bar), ["Mercury", "Fix queue timeout", "Venus", "Deploy hotfix"]);
+        assert!(row_item(&t.bar, 0).subtitle.is_empty(), "Space heading omits its active tab");
+        assert!(row_item(&t.bar, 1).detail.is_empty(), "agent row omits its tab after the title");
+        assert_eq!(row_item(&t.bar, 2).subtitle, "hotfix", "Space heading keeps the worktree branch");
+        assert_eq!(t.bar.selected, 1);
+        assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
+        assert_eq!(t.bar.selected, 3, "down skips the Space heading");
+        assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
+        assert_eq!(t.bar.selected, 1, "down wraps to the first session");
+        assert_eq!(t.bar.handle_mouse(MouseKind::Press, t.bar.list_top as i128 + 1).map(|_| ()), None);
+        assert_eq!(t.bar.selected, 1, "clicking a Space heading keeps the selection");
+
+        assert_eq!(press(&mut t.bar, &[b"\t"]), None);
+        assert_well_formed(&t.bar);
+        assert_eq!(titles(&t.bar), ["Mercury", "Queue logs", "Venus", "Operations"]);
+        assert_eq!(row_item(&t.bar, 1).pane_id.as_deref(), Some("w1:p2"));
+        assert_eq!(row_item(&t.bar, 3).pane_id.as_deref(), Some("w2:p1"));
+        assert_eq!(press(&mut t.bar, &[b"\x1b[Z"]), None);
+        assert_eq!(t.bar.switcher_page_name(), "Agents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_preserves_search_and_retargets_the_right_preview() {
+        let mut t = switcher_bar();
+        t.bar.insert("queue", false);
+        assert_eq!(titles(&t.bar), ["Mercury", "Fix queue timeout"]);
+        let frame = t.bar.compose(70, 14);
+        assert!(crate::textutil::strip_ansi(&frame[1]).contains("Agents │ Terminals"));
+        assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│ Fix queue timeout")));
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w1:p1");
+
+        assert_eq!(press(&mut t.bar, &[b"\t"]), None);
+        assert_eq!(t.bar.query, "queue");
+        assert_eq!(titles(&t.bar), ["Mercury", "Queue logs"]);
+        let frame = t.bar.compose(70, 14);
+        assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│ Queue logs")));
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w1:p2");
+        t.bar.preview_pending.as_mut().unwrap().1 = 0.0;
+        t.bar.pump_preview(t.bar.list_height);
+        assert_eq!(t.fake.calls("read"), [vec!["read", "w1:p2"]]);
+        assert_eq!(press(&mut t.bar, &[b"\x15"]), None);
+        assert_eq!(t.bar.switcher_page_name(), "Terminals");
+        assert!(t.bar.query.is_empty());
+        assert_eq!(press(&mut t.bar, &[b"\t"]), None);
+        t.bar.insert("Manually named", false);
+        assert_eq!(titles(&t.bar), ["Mercury", "Fix queue timeout"], "the hidden tab name remains searchable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_keeps_the_heading_in_a_single_space_and_handles_an_empty_page() {
+        let snapshot = pyjson::loads(r#"{
+            "workspaces": [{"workspace_id": "w1", "label": "Mercury"}],
+            "tabs": [{"workspace_id": "w1", "tab_id": "w1:t1"}],
+            "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "terminal_title_stripped": "Shell"}]
+        }"#).unwrap();
+        let config = config_of(&[("layout", Value::str("switcher"))]);
+        let mut t = bar_with(snapshot, config, Recents::new(None));
+        assert!(t.bar.rows.is_empty());
+        assert_eq!(press(&mut t.bar, &[b"\r"]), None);
+        assert_eq!(press(&mut t.bar, &[b"\t"]), None);
+        assert_eq!(titles(&t.bar), ["Mercury", "Shell"]);
+        assert_eq!(t.bar.selected_item().title, "Shell");
+        assert_eq!(press(&mut t.bar, &[b"\r"]), Some("confirm"));
     }
 
     #[cfg(unix)]

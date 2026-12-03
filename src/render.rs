@@ -77,6 +77,14 @@ pub struct Layout {
 }
 
 pub fn compute_layout(width: isize, height: isize, preview: bool) -> Layout {
+    layout_with_preview(width, height, preview, MIN_LIST, PREVIEW_MIN)
+}
+
+pub fn compute_switcher_layout(width: isize, height: isize, preview: bool) -> Layout {
+    layout_with_preview(width, height, preview, 32, 24)
+}
+
+fn layout_with_preview(width: isize, height: isize, preview: bool, list_min: isize, preview_min: isize) -> Layout {
     let rules = height >= 8;
     let footer = height >= 6;
     let list_top = if rules { 2 } else { 1 };
@@ -86,8 +94,8 @@ pub fn compute_layout(width: isize, height: isize, preview: bool) -> Layout {
     let mut preview_width = 0;
     let mut list_width = inner;
     let separator = pystr::len(SEPARATOR) as isize;
-    if preview && inner >= PREVIEW_MIN + MIN_LIST + separator {
-        preview_width = PREVIEW_MAX.min(PREVIEW_MIN.max(inner / 3));
+    if preview && inner >= preview_min + list_min + separator {
+        preview_width = (inner / 3).clamp(preview_min, PREVIEW_MAX).min(inner - list_min - separator);
         list_width = inner - preview_width - separator;
     }
     Layout { list_top, list_height, rules, footer, inner_width: inner, list_width, preview_width }
@@ -443,6 +451,26 @@ pub fn render_rule(theme: &Theme, width: isize) -> String {
     segments_to_text(theme, &[Segment::new("unknown", "─".repeat(width.max(0) as usize))], "")
 }
 
+pub fn render_switcher_tabs(theme: &Theme, width: isize, agents_active: bool) -> String {
+    let labels = ["Agents", "Terminals"];
+    let active = usize::from(!agents_active);
+    let divider = " │ ";
+    let tabs_width = (labels.iter().map(|label| display_width(label)).sum::<usize>() + display_width(divider)) as isize;
+    if width < tabs_width {
+        return highlighted_label(theme, &truncate(labels[active], width));
+    }
+    let tab = |index| {
+        let text = labels[index];
+        if index == active {
+            highlighted_label(theme, text)
+        } else {
+            theme.paint("muted", text)
+        }
+    };
+    let rule = if width > tabs_width + 2 { format!("  {}", render_rule(theme, width - tabs_width - 2)) } else { String::new() };
+    format!("{}{}{}{}", tab(0), theme.paint("unknown", divider), tab(1), rule)
+}
+
 pub fn render_footer(theme: &Theme, width: isize, hints: &[(&str, &str)], counter: &str) -> String {
     let mut segments: Vec<Segment> = Vec::new();
     for (index, (key, label)) in hints.iter().enumerate() {
@@ -549,6 +577,15 @@ pub fn render_empty_state(theme: &Theme, width: isize, query: &str, has_items: b
         lines.push(pad(&format!("{}{}", " ".repeat(left as usize), rendered), width));
     }
     lines
+}
+
+pub fn render_switcher_empty(theme: &Theme, width: isize, query: &str, page: &str) -> Vec<String> {
+    if !query.trim().is_empty() {
+        return render_empty_state(theme, width, query, true, "");
+    }
+    let message = truncate(if page == "Agents" { "No agents in this session" } else { "No terminals in this session" }, width);
+    let left = ((width - display_width(&message) as isize) / 2).max(0) as usize;
+    vec![format!("{}{}", " ".repeat(left), theme.paint("muted", &message))]
 }
 
 pub fn render_preview(

@@ -15,7 +15,7 @@ use crate::title_watcher;
 use std::io::Write;
 use std::path::PathBuf;
 
-pub const VERSION: &str = "0.14.0";
+pub const VERSION: &str = "0.15.0";
 
 pub const USAGE: &str = "herdr-bar - jump to any Herdr tab, pane, or agent
 
@@ -229,7 +229,7 @@ pub fn main(args: Vec<String>) -> i32 {
     }
     let fetch_config = config.clone();
     // The plugin actions, when asked for, are a third read of their own.
-    let actions = config.actions.then(|| {
+    let actions = (config.actions && !config.is_switcher()).then(|| {
         let mut client = client.clone();
         std::thread::spawn(move || load_actions(&mut client))
     });

@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 (Zeppelinpp fork)
+
+- Add the opt-in `switcher` layout with separate Agents and Terminals pages,
+  Space groups, and a live preview. Tab switches pages and carries the search
+  query along. Agents show conversation titles, and Terminals includes unnamed
+  panes that do not host an agent.
+- Keep tab names searchable without adding them to agent rows. Space headings
+  omit the active tab name and retain any worktree branch.
+- Set popup dimensions to 75% width and 70% height. Document how to replace
+  Herdr's Go to shortcut with `prefix+o` and install from the fork.
+
+### Inherited from upstream since 0.14.0
 
 - Add `"layout": "tree"` (#33), which groups the rows under their workspace
   with `├─`/`└─` branches, as Herdr's Go to picker does, while keeping the

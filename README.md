@@ -1,6 +1,13 @@
 # herdr-bar — auto tab titles, agent icons & Cmd+K search
 
-[![ci](https://github.com/jeffarese/herdr-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/jeffarese/herdr-bar/actions/workflows/ci.yml)
+This fork of [jeffarese/herdr-bar](https://github.com/jeffarese/herdr-bar) adds
+an optional [session switcher](#session-switcher) for the Herdr TUI. It starts
+on **Agents**, with **Terminals** one Tab press away. Both pages group rows by
+Space and keep the selected pane's live preview on the right. Agent rows lead
+with the conversation title and omit the trailing tab name. The popup opens
+at 75% width and 70% height.
+
+[Releases for this fork](https://github.com/Zeppelinpp/herdr-bar/releases)
 
 > [!TIP]
 > ### Using the new Herdr desktop app? Get [herdr-bar-mod](https://github.com/jeffarese/herdr-bar-mod)
@@ -42,8 +49,8 @@ quick switcher, for the terminal.
   before you leap.
 - **closes tabs** — `⌦` on a row closes its tab once you confirm, so the
   session you are looking at is the session you can tidy.
-- **one small native binary** — written in Rust, no runtime to install. Herdr
-  downloads the prebuilt binary for your platform when it installs the plugin.
+- **one small native binary** — written in Rust, no runtime to install. The
+  installer uses a prebuilt binary when one is available for your platform.
   On a session with 2,000 rows, the first frame takes about 24 ms and a
   keystroke about 10 ms (p99). A small background watcher runs when tab
   updates are enabled.
@@ -51,21 +58,33 @@ quick switcher, for the terminal.
 ## Install
 
 ```bash
-herdr plugin install jeffarese/herdr-bar
+herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.0
 ```
 
-Then bind a key (herdr does not add keybindings for you). In your herdr
-`config.toml`:
+To enable the two pages, add this to `config.json` in the directory printed by
+`herdr plugin config-dir herdr-bar`:
+
+```json
+{"layout": "switcher"}
+```
+
+To use the switcher in place of Herdr's Go to navigator, merge these settings
+into your Herdr `config.toml`. The notification target moves off `prefix+o`
+so the shortcut is free on a default installation, too.
 
 ```toml
+[keys]
+goto = []
+open_notification_target = "prefix+alt+o"
+
 [[keys.command]]
-key = "prefix+k"
+key = "prefix+o"
 type = "plugin_action"
 command = "herdr-bar.open"
-description = "command bar"
+description = "session switcher"
 ```
 
-Reload with `herdr server reload-config`, then press `ctrl+b k`.
+Reload config from the Herdr menu, then press `prefix` followed by `o`.
 
 Requires herdr 0.9.0+ (startup hooks and agent session metadata) on macOS,
 Linux or Windows, x86_64 or ARM. Herdr refuses to install the plugin on anything
@@ -393,6 +412,23 @@ work as they do in the list. Selecting a heading focuses that workspace. With a
 single workspace there are no headings and the rows stay flat; plugin actions
 follow the groups.
 
+### Session switcher
+
+Set `"layout": "switcher"` in `config.json` to open on the **Agents** page.
+Press `Tab` or `Shift+Tab` to switch between **Agents** and **Terminals**. The
+search text follows you across pages; `Ctrl+U` clears it on the current page.
+Use the arrows to select a row and `Enter` to focus its exact pane. Space
+headings group both pages, even in a single Space, and are skipped as you move.
+
+Agents show the reported conversation title, with the terminal or tab title as
+a fallback. Tab names are searchable without appearing after the title. Space
+headings show the worktree branch when present. Terminals lists every pane
+without a detected agent, including unnamed panes and shells sharing a tab with
+an agent. Titles are searchable.
+The right side previews the selected pane whenever the popup is wide enough;
+`Ctrl+O` toggles it. The switcher uses its two pages in place of `scope` and
+plugin action rows.
+
 ## Configuring
 
 Optional. Write `config.json` in the plugin config directory
@@ -429,7 +465,7 @@ Optional. Write `config.json` in the plugin config directory
 | `tab_status` | `false` | opt in to agent logos and status glyphs in tab names; `false` restores labels still owned by the watcher |
 | `running_time` | `true` | per-row running time (`47s`, `2h04m`); `false` hides it and skips the per-pane `process_info`/`ps` reading, so the bar opens faster |
 | `scope` | `"all"` | the filter the bar opens with: `"agent"` (`@ agents`), `"pane"` (`% panes`), `"tab"` (`$ shells`), `"blocked"` (`! needs you`), `"action"` (`> actions`, with `"actions": true`) or `"all"`; `backspace` on an empty query still clears it, and `ctrl+u` returns to it |
-| `layout` | `"list"` | `"list"`, the flat alt-tab order, or `"tree"`: rows grouped under their workspace (see [Tree layout](#using-it)); the tree always shows workspace headings, whatever `workspaces` says |
+| `layout` | `"list"` | `"list"`: flat alt-tab order; `"tree"`: grouped by workspace; `"switcher"`: [Agents and Terminals pages](#session-switcher), both grouped by workspace |
 | `select_current` | `false` | `true` opens with the row you are in selected instead of the one you came from; the order stays the same, so that row follows the recently visited ones |
 | `actions` | `false` | `true` lists plugin actions as rows that run on Enter; `>` filters to them. The list is read once per open |
 | `colors` | `{}` | role → `#rrggbb`, an ANSI name (`bright_blue`), or 0-255. Roles: `accent`, `match`, `text`, `muted`, `blocked`, `working`, `done`, `idle`, `unknown`, plus `agent_claude`, `agent_codex`, `agent_pi`, `agent_grok`, `agent_kimi`, `agent_gemini`, `agent_cursor`, `agent_opencode`, `agent_agy` |
@@ -445,7 +481,7 @@ See [Agent icons at a glance](#agent-icons-at-a-glance) for font setup.
 Detection cannot verify your terminal's active font mapping; if you see boxes,
 check the mapping or set `"agent_icons": "none"`. Unknown agents keep text labels.
 
-Popup size lives in herdr, not here. Override the manifest's `74%` × `62%` per
+Popup size is set in the plugin manifest. Override its `75%` × `70%` per
 invocation with `herdr plugin pane open --plugin herdr-bar --entrypoint bar
 --placement popup --width 60% --height 50%`.
 
@@ -492,7 +528,7 @@ in the server's state subdirectory. Tab titles themselves are stored by Herdr.
 ## Development
 
 ```bash
-git clone https://github.com/jeffarese/herdr-bar
+git clone https://github.com/Zeppelinpp/herdr-bar
 cd herdr-bar
 HERDR_BAR_BUILD=source sh scripts/install.sh   # build this clone (Rust 1.88+)
 herdr plugin link .         # link never runs the build step, so build first
