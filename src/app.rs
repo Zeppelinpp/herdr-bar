@@ -16,6 +16,7 @@ use crate::paint::Painter;
 use crate::pystr;
 use crate::pyjson::Value;
 use crate::render::{self, compute_layout, scrollbar_column, Layout, Row, Tree};
+use crate::space_tree::{self, WorktreeParents};
 use crate::term::Terminal;
 use crate::textutil::{pad, sanitize};
 use crate::theme::Theme;
@@ -153,6 +154,7 @@ pub struct Pool {
     /// The tab and agent items, then the pane items.
     items: Vec<Item>,
     item_count: usize,
+    worktree_parents: WorktreeParents,
 }
 
 impl Pool {
@@ -171,7 +173,12 @@ impl Pool {
         }
         let item_count = items.len();
         items.extend(if config.is_switcher() { build_terminal_items(snapshot) } else { build_pane_items(snapshot) });
-        Pool { workspace_count, items, item_count }
+        let worktree_parents = if config.is_switcher() {
+            space_tree::worktree_parents(snapshot.get("workspaces").list_or_empty())
+        } else {
+            WorktreeParents::new()
+        };
+        Pool { workspace_count, items, item_count, worktree_parents }
     }
 }
 
@@ -185,6 +192,7 @@ pub struct Bar {
     pub pool: Vec<Item>,
     item_count: usize,
     pane_end: usize,
+    worktree_parents: WorktreeParents,
     /// The action rows, read once per run: plugins cannot change while the
     /// popup owns the screen.
     pub actions: Vec<Item>,
@@ -234,6 +242,7 @@ impl Bar {
             pool: Vec::new(),
             item_count: 0,
             pane_end: 0,
+            worktree_parents: WorktreeParents::new(),
             actions: Vec::new(),
             rows: Vec::new(),
             tree_headers: 0,
@@ -330,6 +339,7 @@ impl Bar {
     fn install(&mut self, pool: Pool, force: bool) {
         let keep = if self.rows.is_empty() { None } else { Some(self.selected_item().key.clone()) };
         self.workspace_count = pool.workspace_count;
+        self.worktree_parents = pool.worktree_parents;
         for item in &pool.items[..pool.item_count] {
             if item.focused && item.kind != KIND_SPACE {
                 self.current_key = Some(item.key.clone());
@@ -356,7 +366,12 @@ impl Bar {
             // selection follows it there instead of landing on a heading --
             // also when a refresh takes away the row that was selected.
             let preferred = rows.first().map(|row| row.item);
-            let (rows, added) = self.tree(rows);
+            let (rows, added) = if self.config.is_switcher() {
+                let searching = !split_query(&self.query).is_empty();
+                space_tree::group_rows(rows, &self.pool, &self.worktree_parents, searching)
+            } else {
+                self.tree(rows)
+            };
             self.rows = rows;
             self.tree_headers = added;
             let lost = match &keep_key {
@@ -364,7 +379,7 @@ impl Bar {
                 None => self.selected == 0,
             };
             let on_heading = self.config.is_switcher()
-                && self.rows.get(self.selected).is_some_and(|row| row.tree == Tree::Header);
+                && self.rows.get(self.selected).is_some_and(|row| row.tree.is_heading());
             if lost || (keep_key.is_none() && on_heading) {
                 keep_key = None;
                 self.selected = preferred.and_then(|item| self.rows.iter().position(|row| row.item == item)).unwrap_or(0);
@@ -577,7 +592,7 @@ impl Bar {
         if self.config.is_switcher() {
             let targets: Vec<usize> = self.rows.iter()
                 .enumerate()
-                .filter_map(|(index, row)| (row.tree != Tree::Header).then_some(index))
+                .filter_map(|(index, row)| (!row.tree.is_heading()).then_some(index))
                 .collect();
             let position = targets.binary_search(&self.selected).unwrap_or(0) as isize;
             self.selected = targets[move_index(position, delta, targets.len(), wrap)];
@@ -959,7 +974,7 @@ impl Bar {
         }
         let target = self.offset as i128 + row_index;
         let row = self.rows.get(target as usize)?;
-        if self.config.is_switcher() && row.tree == Tree::Header {
+        if self.config.is_switcher() && row.tree.is_heading() {
             return None;
         }
         if target == self.selected as i128 {
@@ -1184,13 +1199,10 @@ impl Bar {
         } else if selected >= offset + height {
             offset = selected - height + 1;
         }
-        if self.config.is_switcher()
-            && height > 1
-            && offset == selected
-            && selected > 0
-            && self.rows[selected as usize - 1].tree == Tree::Header
-        {
-            offset -= 1;
+        if self.config.is_switcher() {
+            while offset > 0 && selected - offset + 1 < height && self.rows[offset as usize - 1].tree.is_heading() {
+                offset -= 1;
+            }
         }
         self.offset = offset.min((self.rows.len() as isize - height).max(0)).max(0) as usize;
     }
@@ -2014,7 +2026,7 @@ mod tests {
         let mut open: Option<String> = None;
         for (index, (tree, kind, workspace)) in rows.iter().enumerate() {
             match tree {
-                Tree::Header => {
+                Tree::Header | Tree::SpaceHeader => {
                     assert_eq!(*kind, KIND_SPACE, "row {index}");
                     assert!(open.is_none(), "row {index}: heading inside a group");
                     open = Some(workspace.clone());
@@ -2027,6 +2039,7 @@ mod tests {
                     }
                 }
                 Tree::None => assert!(open.is_none(), "row {index}: flat row inside a group"),
+                Tree::WorktreeHeader { .. } | Tree::WorktreeEntry { .. } => panic!("row {index}: unexpected worktree"),
             }
         }
         assert!(open.is_none(), "last group left open");
@@ -2128,6 +2141,64 @@ mod tests {
         assert_eq!(titles(&t.bar), ["Mercury", "Shell"]);
         assert_eq!(t.bar.selected_item().title, "Shell");
         assert_eq!(press(&mut t.bar, &[b"\r"]), Some("confirm"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_nests_worktrees_on_both_pages_and_keeps_search_context() {
+        let snapshot = pyjson::loads(r#"{
+            "focused_pane_id": "w3:p1",
+            "workspaces": [
+                {"workspace_id": "w1", "label": "Project", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": false}},
+                {"workspace_id": "w2", "label": "Other Space"},
+                {"workspace_id": "w3", "label": "Fix queue", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": true, "checkout_path": "/other-dir/fix-queue"}},
+                {"workspace_id": "w4", "label": "Fix UI", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": true}},
+                {"workspace_id": "w5", "label": "Standalone worktree", "worktree": {"repo_key": "/different/.git", "is_linked_worktree": true}}
+            ],
+            "tabs": [
+                {"workspace_id": "w1", "tab_id": "w1:t1", "label": "Project shell"},
+                {"workspace_id": "w3", "tab_id": "w3:t1"},
+                {"workspace_id": "w4", "tab_id": "w4:t1"},
+                {"workspace_id": "w5", "tab_id": "w5:t1", "label": "Standalone shell"}
+            ],
+            "panes": [
+                {"pane_id": "w1:p1", "tab_id": "w1:t1"},
+                {"pane_id": "w3:p1", "tab_id": "w3:t1"},
+                {"pane_id": "w3:p2", "tab_id": "w3:t1", "terminal_title_stripped": "Queue logs"},
+                {"pane_id": "w4:p1", "tab_id": "w4:t1"},
+                {"pane_id": "w5:p1", "tab_id": "w5:t1"}
+            ],
+            "agents": [
+                {"agent": "pi", "pane_id": "w4:p1", "tab_id": "w4:t1", "tokens": {"thread_title": "Update layout"}},
+                {"agent": "pi", "pane_id": "w3:p1", "tab_id": "w3:t1", "tokens": {"thread_title": "Debug queue timeout"}}
+            ]
+        }"#).unwrap();
+        let config = config_of(&[
+            ("layout", Value::str("switcher")),
+            ("running_time", Value::Bool(false)),
+            ("select_current", Value::Bool(true)),
+        ]);
+        let mut t = bar_with(snapshot, config, Recents::new(None));
+        assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Debug queue timeout", "Fix UI", "Update layout"]);
+        let frame = t.bar.compose(100, 16);
+        assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│  └─")));
+        assert_eq!(t.bar.tree_headers, 3);
+        assert_eq!(row_item(&t.bar, 1).kind, KIND_SPACE);
+        assert_eq!(t.bar.handle_mouse(MouseKind::Press, t.bar.list_top as i128 + 2).map(|_| ()), None);
+        assert_eq!(t.bar.selected_item().title, "Debug queue timeout");
+        assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
+        assert_eq!(t.bar.selected_item().title, "Update layout");
+
+        t.bar.insert("queue", false);
+        assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Debug queue timeout"]);
+        assert_eq!(press(&mut t.bar, &[b"\t"]), None);
+        assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Queue logs"]);
+        assert_eq!(t.bar.selected_item().pane_id.as_deref(), Some("w3:p2"));
+        t.bar.compose(100, 16);
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w3:p2");
+        assert_eq!(press(&mut t.bar, &[b"\x15"]), None);
+        assert_eq!(titles(&t.bar), ["Project", "Project shell", "Fix queue", "Queue logs", "Standalone worktree", "Standalone shell"]);
+        assert_eq!(t.bar.rows[4].tree, Tree::SpaceHeader);
     }
 
     #[cfg(unix)]

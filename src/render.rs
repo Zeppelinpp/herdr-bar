@@ -45,12 +45,24 @@ pub enum Tree {
     /// The flat list, or a row outside any workspace.
     #[default]
     None,
-    /// A workspace heading its group.
+    /// A workspace heading in the original tree layout.
     Header,
+    /// A top-level Space heading in the switcher.
+    SpaceHeader,
     /// A row inside a workspace, with more after it.
     Branch,
     /// The last row inside a workspace.
     Last,
+    /// A linked worktree nested under its primary Space.
+    WorktreeHeader { last: bool },
+    /// A selectable row under a linked worktree.
+    WorktreeEntry { last_worktree: bool, last: bool },
+}
+
+impl Tree {
+    pub fn is_heading(self) -> bool {
+        matches!(self, Self::Header | Self::SpaceHeader | Self::WorktreeHeader { .. })
+    }
 }
 
 pub const TREE_BRANCH: &str = "├─ ";
@@ -271,9 +283,13 @@ pub fn render_row(
     let logo = if theme.agent_icons { icons::logo_for(item.agent.as_deref()) } else { None };
     let mut leading = vec![marker];
     match row.tree {
-        Tree::Branch => leading.push(Segment::new("unknown", TREE_BRANCH)),
-        Tree::Last => leading.push(Segment::new("unknown", TREE_LAST)),
-        Tree::None | Tree::Header => {}
+        Tree::Branch | Tree::WorktreeHeader { last: false } => leading.push(Segment::new("unknown", TREE_BRANCH)),
+        Tree::Last | Tree::WorktreeHeader { last: true } => leading.push(Segment::new("unknown", TREE_LAST)),
+        Tree::WorktreeEntry { last_worktree, last } => {
+            leading.push(Segment::new("unknown", if last_worktree { "   " } else { "│  " }));
+            leading.push(Segment::new("unknown", if last { TREE_LAST } else { TREE_BRANCH }));
+        }
+        Tree::None | Tree::Header | Tree::SpaceHeader => {}
     }
     if let Some(logo) = logo {
         leading.push(Segment::new(agent_role(item.agent.as_deref()), format!("{}  ", logo)));
@@ -316,7 +332,7 @@ pub fn render_row(
         let marks = field_marks(item, row, word, 0);
         meta.push(chunk(glyph_role, word, &marks));
     }
-    if item.kind == KIND_SPACE && row.tree != Tree::Header {
+    if item.kind == KIND_SPACE && !row.tree.is_heading() {
         meta.push(chunk("muted", "space", &field_marks(item, row, "space", 0)));
     } else if item.kind == KIND_PANE {
         meta.push(chunk("muted", "pane", &field_marks(item, row, "pane", 0)));
@@ -334,8 +350,13 @@ pub fn render_row(
     let title_width = (available - if meta_w > 0 { meta_w + 2 } else { 0 }).max(1);
 
     let (title_text, positions, _) = window_positions(&item.title, title_width, &row.positions);
-    let title_role = if item.status == "working" { "working" } else { "text" };
-    let mut title_segments = highlight(&title_text, &positions, title_role, selected || row.tree == Tree::Header);
+    let title_role = match row.tree {
+        Tree::SpaceHeader => "space_heading",
+        Tree::WorktreeHeader { .. } => "worktree_heading",
+        _ if item.status == "working" => "working",
+        _ => "text",
+    };
+    let mut title_segments = highlight(&title_text, &positions, title_role, selected || row.tree.is_heading());
 
     let mut used = plain_width(&title_segments);
     if !item.detail.is_empty() {

@@ -45,6 +45,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("idle", "bright_green"),
     ("unknown", "bright_black"),
     ("match", "bright_blue"),
+    ("space_heading", "bright_magenta"),
+    ("worktree_heading", "bright_cyan"),
     ("agent_claude", "#D97757"),
     ("agent_codex", "#10A37F"),
     ("agent_kimi", "#9B8AFB"),

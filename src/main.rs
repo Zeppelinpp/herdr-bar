@@ -26,6 +26,7 @@ mod pystr;
 mod render;
 mod renaming_guard;
 mod sequences;
+mod space_tree;
 mod sha256;
 mod tab_status;
 mod term;
