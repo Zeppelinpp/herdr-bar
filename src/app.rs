@@ -55,6 +55,7 @@ fn scope_chip(scope: &str) -> &'static str {
 pub const TITLE_BONUS: i64 = 40;
 pub const PREVIEW_DEBOUNCE: f64 = 0.07;
 pub const PREVIEW_TTL: f64 = 1.5;
+const PREVIEW_HISTORY_LINES: i64 = 200;
 pub const ESC_TIMEOUT: f64 = 0.04;
 pub const STATUS_TTL: f64 = 2.5;
 
@@ -220,6 +221,9 @@ pub struct Bar {
     snapshot_answer: Vec<u8>,
     preview_cache: HashMap<String, (f64, Vec<String>)>,
     preview_pending: Option<(String, f64)>,
+    preview_target: Option<String>,
+    preview_start: Option<isize>,
+    preview_scroll: render::PreviewScroll,
     ages: HashMap<String, Option<(f64, f64)>>,
     age_queue: Vec<String>,
     last_refresh: f64,
@@ -266,6 +270,9 @@ impl Bar {
             snapshot_answer: Vec::new(),
             preview_cache: HashMap::new(),
             preview_pending: None,
+            preview_target: None,
+            preview_start: None,
+            preview_scroll: render::PreviewScroll::default(),
             ages: HashMap::new(),
             age_queue: Vec::new(),
             last_refresh: 0.0,
@@ -695,6 +702,12 @@ impl Bar {
             "enter" => return if self.rows.is_empty() { None } else { Some(Outcome::Confirm) },
             "up" | "ctrl+p" | "ctrl+k" => self.move_by(-1, true),
             "down" | "ctrl+n" | "ctrl+j" => self.move_by(1, true),
+            "shift+k" => {
+                self.scroll_preview(-1);
+            }
+            "shift+j" => {
+                self.scroll_preview(1);
+            }
             "tab" => self.cycle_scope(1),
             "shift+tab" => self.cycle_scope(-1),
             "pgup" | "alt+v" => self.move_by(-self.page(), false),
@@ -955,7 +968,22 @@ impl Bar {
         None
     }
 
-    fn handle_mouse(&mut self, kind: MouseKind, y: i128) -> Option<Outcome> {
+    fn handle_mouse(&mut self, kind: MouseKind, x: i128, y: i128) -> Option<Outcome> {
+        let row_index = y.saturating_sub(1 + self.list_top as i128);
+        if (0..self.list_height as i128).contains(&row_index)
+            && self.preview_start.is_some_and(|start| x >= start as i128)
+        {
+            match kind {
+                MouseKind::WheelUp => {
+                    self.scroll_preview(-3);
+                }
+                MouseKind::WheelDown => {
+                    self.scroll_preview(3);
+                }
+                _ => {}
+            }
+            return None;
+        }
         match kind {
             MouseKind::WheelUp => {
                 self.move_by(-3, false);
@@ -968,7 +996,6 @@ impl Bar {
             MouseKind::Release => return None,
             MouseKind::Press => {}
         }
-        let row_index = y - 1 - self.list_top as i128;
         if row_index < 0 || row_index >= self.list_height as i128 {
             return None;
         }
@@ -987,17 +1014,41 @@ impl Bar {
 
     // -- preview ------------------------------------------------------------
 
-    fn preview_lines(&mut self, item: Option<usize>) -> (Vec<String>, bool) {
-        let Some(index) = item else { return (Vec::new(), false) };
-        let item = &self.pool[index];
-        let Some(pane_id) = item.pane_id.clone().filter(|p| !p.is_empty()) else { return (Vec::new(), false) };
+    fn preview_pane(&self, item: Option<usize>) -> Option<&str> {
+        let item = &self.pool[item?];
         if item.kind == KIND_SPACE {
-            return (Vec::new(), false);
+            return None;
         }
+        item.pane_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    fn selected_preview_pane(&self) -> Option<&str> {
+        self.preview_pane(self.rows.get(self.selected).map(|row| row.item))
+    }
+
+    fn scroll_preview(&mut self, rows: isize) -> bool {
+        let selected = self.selected_preview_pane();
+        if !self.preview_enabled || self.preview_start.is_none() || selected.is_none() {
+            return false;
+        }
+        // Selection may have moved in the same input batch, before its preview was drawn.
+        if selected == self.preview_target.as_deref() {
+            self.preview_scroll.scroll_by(rows);
+            if self.preview_scroll.is_paused() {
+                self.preview_pending = None;
+            }
+            self.dirty = true;
+        }
+        true
+    }
+
+    fn preview_lines(&mut self, item: Option<usize>) -> (Vec<String>, bool) {
+        let Some(pane_id) = self.preview_pane(item).map(str::to_owned) else { return (Vec::new(), false) };
         let cached = self.preview_cache.get(&pane_id);
         let now = monotonic();
         if let Some((taken, lines)) = cached {
-            if now - taken < PREVIEW_TTL {
+            // Keep the current snapshot while the user is reading older output.
+            if now - taken < PREVIEW_TTL || self.preview_scroll.is_paused() {
                 return (lines.clone(), false);
             }
         }
@@ -1014,7 +1065,19 @@ impl Bar {
             return;
         }
         self.preview_pending = None;
-        let text = self.client.read_pane(&pane_id, height.max(4) as i64, "visible").unwrap_or_default();
+        let (source, count) = if self.config.is_switcher() {
+            if !self.preview_enabled
+                || self.selected_preview_pane() != Some(pane_id.as_str())
+                || self.preview_target.as_deref() != Some(pane_id.as_str())
+            {
+                return;
+            }
+            let source = if self.scope == "agent" { "recent_unwrapped" } else { "recent" };
+            (source, PREVIEW_HISTORY_LINES)
+        } else {
+            ("visible", height.max(4) as i64)
+        };
+        let text = self.client.read_pane(&pane_id, count, source).unwrap_or_default();
         let mut lines: Vec<String> = pystr::splitlines(&text).iter().map(|line| sanitize(line, " ")).collect();
         while lines.last().map(|l| pystr::strip(l).is_empty()).unwrap_or(false) {
             lines.pop();
@@ -1146,14 +1209,24 @@ impl Bar {
             rows.push(format!(" {}", divider));
         }
 
-        let selected = if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) };
+        let selected = self.rows.get(self.selected).map(|row| row.item);
+        self.preview_start = (switcher && layout.preview_width > 0).then_some(2 + layout.list_width);
+        let preview_target = self.preview_start.and_then(|_| self.preview_pane(selected)).map(str::to_owned);
+        if preview_target != self.preview_target {
+            self.preview_target = preview_target;
+            self.preview_scroll = render::PreviewScroll::default();
+        }
         let mut preview_body: Vec<String> = Vec::new();
         if layout.preview_width != 0 {
-            let (lines, loading) = self.preview_lines(selected);
+            let (mut lines, loading) = self.preview_lines(selected);
+            if switcher && self.scope == "agent" {
+                lines = render::wrap_preview_lines(&lines, layout.preview_width as usize);
+            }
+            let visible = if switcher { self.preview_scroll.visible(&lines, layout.list_height) } else { &lines };
             preview_body = render::render_preview(
                 &self.theme,
                 selected.map(|i| &self.pool[i]),
-                &lines,
+                visible,
                 layout.preview_width,
                 layout.list_height,
                 loading,
@@ -1268,7 +1341,10 @@ impl Bar {
             return render::render_footer(&self.theme, width, &[("⏎", "save"), ("esc", "keep"), ("^u", "clear")], "renaming");
         }
         if self.config.is_switcher() {
-            let hints = [("⇥", "switch page"), ("↑↓", "move"), ("⏎", "jump"), ("^o", "preview"), ("esc", "quit")];
+            let mut hints = vec![("⇥", "switch page"), ("↑↓", "move"), ("⏎", "jump"), ("^o", "preview"), ("esc", "quit")];
+            if self.preview_target.is_some() {
+                hints.insert(4, ("⇧jk", "scroll"));
+            }
             let shown = self.rows.len() - self.tree_headers;
             return render::render_footer(&self.theme, width, &hints, &shown.to_string());
         }
@@ -1374,14 +1450,19 @@ impl Bar {
             let found = match event {
                 Event::Key(name) => self.handle_key(name),
                 Event::Text(text) => {
-                    self.insert(text, false);
+                    // Legacy terminals send Shift+J/K as uppercase letters.
+                    match text.as_str() {
+                        "J" if self.scroll_preview(1) => {}
+                        "K" if self.scroll_preview(-1) => {}
+                        _ => self.insert(text, false),
+                    }
                     None
                 }
                 Event::Paste(text) => {
                     self.insert(text, true);
                     None
                 }
-                Event::Mouse { kind, y, .. } => self.handle_mouse(*kind, *y),
+                Event::Mouse { kind, x, y } => self.handle_mouse(*kind, *x, *y),
             };
             if found.is_some() {
                 outcome = found;
@@ -1602,6 +1683,7 @@ mod tests {
     #[cfg(unix)]
     struct State {
         snapshot: Value,
+        preview: String,
         calls: Vec<Vec<String>>,
         fail: bool,
         close_error: Option<String>,
@@ -1657,9 +1739,9 @@ mod tests {
                 result.insert("snapshot", state.snapshot.clone());
             }
             "pane.read" => {
-                state.calls.push(vec!["read".into(), s(&params, "pane_id")]);
+                state.calls.push(vec!["read".into(), s(&params, "pane_id"), s(&params, "source")]);
                 let mut read = Map::new();
-                read.insert("text", Value::str(testutil::preview_text()));
+                read.insert("text", Value::str(&state.preview));
                 result.insert("read", Value::Dict(read));
             }
             "pane.process_info" => {
@@ -1732,6 +1814,7 @@ mod tests {
             let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind fake herdr");
             let state: Shared = std::sync::Arc::new(std::sync::Mutex::new(State {
                 snapshot,
+                preview: testutil::preview_text().to_owned(),
                 calls: Vec::new(),
                 fail: false,
                 close_error: None,
@@ -2081,11 +2164,15 @@ mod tests {
         assert!(row_item(&t.bar, 1).detail.is_empty(), "agent row omits its tab after the title");
         assert_eq!(row_item(&t.bar, 2).subtitle, "hotfix", "Space heading keeps the worktree branch");
         assert_eq!(t.bar.selected, 1);
-        assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
-        assert_eq!(t.bar.selected, 3, "down skips the Space heading");
-        assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
-        assert_eq!(t.bar.selected, 1, "down wraps to the first session");
-        assert_eq!(t.bar.handle_mouse(MouseKind::Press, t.bar.list_top as i128 + 1).map(|_| ()), None);
+        assert_eq!(press(&mut t.bar, &[b"\x0a"]), None);
+        assert_eq!(t.bar.selected, 3, "ctrl+j skips the Space heading");
+        assert_eq!(press(&mut t.bar, &[b"\x0a"]), None);
+        assert_eq!(t.bar.selected, 1, "ctrl+j wraps to the first session");
+        assert_eq!(press(&mut t.bar, &[b"\x0b"]), None);
+        assert_eq!(t.bar.selected, 3, "ctrl+k wraps to the last session");
+        assert_eq!(press(&mut t.bar, &[b"\x0b"]), None);
+        assert_eq!(t.bar.selected, 1);
+        assert_eq!(t.bar.handle_mouse(MouseKind::Press, 2, t.bar.list_top as i128 + 1).map(|_| ()), None);
         assert_eq!(t.bar.selected, 1, "clicking a Space heading keeps the selection");
 
         assert_eq!(press(&mut t.bar, &[b"\t"]), None);
@@ -2116,7 +2203,7 @@ mod tests {
         assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w1:p2");
         t.bar.preview_pending.as_mut().unwrap().1 = 0.0;
         t.bar.pump_preview(t.bar.list_height);
-        assert_eq!(t.fake.calls("read"), [vec!["read", "w1:p2"]]);
+        assert_eq!(t.fake.calls("read"), [vec!["read", "w1:p2", "recent"]]);
         assert_eq!(press(&mut t.bar, &[b"\x15"]), None);
         assert_eq!(t.bar.switcher_page_name(), "Terminals");
         assert!(t.bar.query.is_empty());
@@ -2184,7 +2271,7 @@ mod tests {
         assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│  └─")));
         assert_eq!(t.bar.tree_headers, 3);
         assert_eq!(row_item(&t.bar, 1).kind, KIND_SPACE);
-        assert_eq!(t.bar.handle_mouse(MouseKind::Press, t.bar.list_top as i128 + 2).map(|_| ()), None);
+        assert_eq!(t.bar.handle_mouse(MouseKind::Press, 2, t.bar.list_top as i128 + 2).map(|_| ()), None);
         assert_eq!(t.bar.selected_item().title, "Debug queue timeout");
         assert_eq!(press(&mut t.bar, &[b"\x1b[B"]), None);
         assert_eq!(t.bar.selected_item().title, "Update layout");
@@ -2553,7 +2640,7 @@ mod tests {
     #[test]
     fn wheel_scrolls_the_selection() {
         let mut t = mouse_bar();
-        t.bar.handle_mouse(MouseKind::WheelDown, 5);
+        t.bar.handle_mouse(MouseKind::WheelDown, 2, 5);
         assert_eq!(t.bar.selected, 3);
     }
 
@@ -2561,16 +2648,16 @@ mod tests {
     #[test]
     fn click_selects_then_confirms() {
         let mut t = mouse_bar();
-        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 5)), None);
+        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 2, 5)), None);
         assert_eq!(t.bar.selected, 2);
-        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 5)), Some("confirm"));
+        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 2, 5)), Some("confirm"));
     }
 
     #[cfg(unix)]
     #[test]
     fn clicks_outside_the_list_are_ignored() {
         let mut t = mouse_bar();
-        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 1)), None);
+        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, 2, 1)), None);
         assert_eq!(t.bar.selected, 0);
     }
 
@@ -3164,6 +3251,63 @@ mod tests {
     }
 
     // -- PreviewTest ------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_scrolls_one_preview_and_resumes_at_the_tail() {
+        let mut t = switcher_bar();
+        let text = (1..=12).map(|line| format!("output {line:02}\n")).collect::<String>();
+        t.fake.set(|state| state.preview = text.clone());
+        settle(&mut t.bar, 70, 14);
+        assert_eq!(t.fake.calls("read"), [vec!["read", "w1:p1", "recent_unwrapped"]]);
+        let tail = t.bar.compose(70, 14);
+        assert!(tail.iter().any(|row| row.contains("output 12")));
+        assert!(!tail.iter().any(|row| row.contains("output 05")));
+
+        // Legacy Shift+K and CSI-u Shift+J both scroll without editing the query.
+        press(&mut t.bar, &[b"K"]);
+        let older = t.bar.compose(70, 14);
+        assert!(older.iter().any(|row| row.contains("output 05")));
+        assert!(!older.iter().any(|row| row.contains("output 12")));
+        assert!(t.bar.query.is_empty());
+        assert_eq!(t.bar.selected, 1);
+
+        t.fake.set(|state| state.preview = format!("{text}output 13\n"));
+        t.bar.preview_cache.get_mut("w1:p1").unwrap().0 = 0.0;
+        assert_eq!(t.bar.compose(70, 14), older);
+        assert!(t.bar.preview_pending.is_none(), "older output stays put while scrolling");
+        press(&mut t.bar, &[b"\x1b[106;2u"]);
+        settle(&mut t.bar, 70, 14);
+        assert!(t.bar.compose(70, 14).iter().any(|row| row.contains("output 13")));
+
+        press(&mut t.bar, &[b"K", b"\x0a"]);
+        settle(&mut t.bar, 70, 14);
+        assert_eq!(t.bar.selected_item().pane_id.as_deref(), Some("w2:p2"));
+        assert!(t.bar.compose(70, 14).iter().any(|row| row.contains("output 13")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switcher_preview_mouse_does_not_move_or_confirm_the_selection() {
+        let mut t = switcher_bar();
+        let output = (1..=12).map(|line| format!("output {line:02}\n")).collect::<String>();
+        t.fake.set(|state| state.preview = output);
+        settle(&mut t.bar, 70, 14);
+        t.bar.compose(70, 14);
+        let x = t.bar.preview_start.unwrap() as i128;
+        let y = t.bar.list_top as i128 + 2;
+        assert_eq!(name(t.bar.handle_mouse(MouseKind::Press, x, y)), None);
+        assert_eq!(name(t.bar.handle_mouse(MouseKind::WheelUp, x, y)), None);
+        let frame = t.bar.compose(70, 14);
+        assert!(frame.iter().any(|row| row.contains("output 03")));
+        assert!(!frame.iter().any(|row| row.contains("output 12")));
+        assert_eq!(t.bar.selected, 1);
+
+        press(&mut t.bar, &[b"\x0f"]);
+        t.bar.compose(70, 14);
+        press(&mut t.bar, &[b"K"]);
+        assert_eq!(t.bar.query, "K");
+    }
 
     #[cfg(unix)]
     #[test]

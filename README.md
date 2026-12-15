@@ -417,10 +417,10 @@ follow the groups.
 Set `"layout": "switcher"` in `config.json` to open on the **Agents** page.
 Press `Tab` or `Shift+Tab` to switch between **Agents** and **Terminals**. The
 search text follows you across pages; `Ctrl+U` clears it on the current page.
-Use the arrows to select a row and `Enter` to focus its exact pane. Space
-headings group both pages, even in a single Space. When a linked worktree and
-its primary Space are both open, the worktree's Space is nested under the
-primary Space, as in Herdr's sidebar. A search keeps both headings for matches
+Use the arrows or `Ctrl+K` / `Ctrl+J` to move up or down, and `Enter` to
+focus the selected pane. Space headings group both pages, even in a single
+Space. When a linked worktree and its primary Space are both open, the
+worktree's Space is nested under the primary Space, as in Herdr's sidebar. A search keeps both headings for matches
 inside a worktree. Space names are magenta and worktree names are cyan; override
 these in `colors.space_heading` and `colors.worktree_heading`. The arrows skip
 all headings.
@@ -432,8 +432,14 @@ without a detected agent, including unnamed panes and shells sharing a tab with
 an agent. Shell titles such as `user@host: ~/project` display as `~/project`;
 the full title is still searchable.
 The right side previews the selected pane whenever the popup is wide enough;
-`Ctrl+O` toggles it. The switcher uses its two pages in place of `scope` and
-plugin action rows.
+`Ctrl+O` toggles it. `Shift+K` / `Shift+J` (uppercase `K` / `J` in terminals
+that send plain text) scroll the preview up or down without changing the
+selected row. The mouse wheel scrolls the column under the pointer. The
+preview follows new output at the bottom and holds its snapshot while you
+read older output. Agent output wraps to the column width; terminal output
+keeps its original rows. How far you can scroll depends on what Herdr can
+read from the pane. The switcher uses its two pages in place of `scope`
+and plugin action rows.
 
 ## Configuring
 

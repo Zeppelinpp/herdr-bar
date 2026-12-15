@@ -11,7 +11,7 @@ use crate::icons;
 use crate::items::{Item, KIND_ACTION, KIND_PANE, KIND_SPACE};
 use crate::pyos;
 use crate::pystr;
-use crate::textutil::{display_width, pad, truncate, truncate_middle, window_positions};
+use crate::textutil::{char_width, display_width, pad, truncate, truncate_middle, window_positions};
 use crate::theme::{Theme, BOLD, RESET, UNDERLINE};
 use std::collections::BTreeMap;
 
@@ -609,6 +609,53 @@ pub fn render_switcher_empty(theme: &Theme, width: isize, query: &str, page: &st
     vec![format!("{}{}", " ".repeat(left), theme.paint("muted", &message))]
 }
 
+const PREVIEW_HEADER_ROWS: usize = 3;
+
+#[derive(Default)]
+pub struct PreviewScroll {
+    top: Option<usize>,
+    tail: usize,
+}
+
+impl PreviewScroll {
+    pub fn is_paused(&self) -> bool {
+        self.top.is_some()
+    }
+
+    pub fn scroll_by(&mut self, rows: isize) {
+        let top = self.top.unwrap_or(self.tail).saturating_add_signed(rows).min(self.tail);
+        self.top = (top < self.tail).then_some(top);
+    }
+
+    pub fn visible<'a>(&mut self, lines: &'a [String], height: isize) -> &'a [String] {
+        let room = (height.max(0) as usize).saturating_sub(PREVIEW_HEADER_ROWS);
+        self.tail = if room == 0 { 0 } else { lines.len().saturating_sub(room) };
+        let top = self.top.unwrap_or(self.tail).min(self.tail);
+        self.top = (top < self.tail).then_some(top);
+        &lines[top..(top + room).min(lines.len())]
+    }
+}
+
+/// Wrap at display columns, preserving hard line breaks and indentation.
+pub fn wrap_preview_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut wrapped = Vec::new();
+    for line in lines {
+        let mut start = 0;
+        let mut columns = 0;
+        for (index, ch) in line.char_indices() {
+            let step = char_width(ch);
+            if columns > 0 && step > 0 && columns + step > width {
+                wrapped.push(line[start..index].to_owned());
+                start = index;
+                columns = 0;
+            }
+            columns += step;
+        }
+        wrapped.push(line[start..].to_owned());
+    }
+    wrapped
+}
+
 pub fn render_preview(
     theme: &Theme,
     item: Option<&Item>,
@@ -776,6 +823,12 @@ mod tests {
         assert_eq!(narrow.preview_width, 0);
         assert!(wide.preview_width > 0);
         assert_eq!(wide.list_width + wide.preview_width + 3, wide.inner_width);
+    }
+
+    #[test]
+    fn preview_wraps_at_display_columns_and_keeps_hard_breaks() {
+        let lines = ["  中文abc".to_owned(), String::new(), "    indent".to_owned()];
+        assert_eq!(wrap_preview_lines(&lines, 5), ["  中", "文abc", "", "    i", "ndent"]);
     }
 
     #[test]

@@ -178,6 +178,9 @@ impl KeyDecoder {
         if params.starts_with('<') && (final_byte == b'M' || final_byte == b'm') {
             return (length, mouse_event(&params[1..], final_byte));
         }
+        if final_byte == b'u' {
+            return (length, preview_letter_key(&params));
+        }
         if final_byte == b'~' {
             if params == "200" {
                 self.paste = Some(Vec::new());
@@ -262,6 +265,26 @@ fn digits_value(text: &str) -> Option<u128> {
     Some(text.parse::<u128>().unwrap_or(u128::MAX))
 }
 
+/// CSI-u can report these shortcuts separately from printable J and K.
+fn preview_letter_key(params: &str) -> Option<Event> {
+    let (code, modifier) = params.split_once(';')?;
+    let letter = match code.split(':').next()? {
+        "106" | "74" => 'j',
+        "107" | "75" => 'k',
+        _ => return None,
+    };
+    let mut modifiers = modifier.split(';').next()?.split(':');
+    let prefix = match modifiers.next()? {
+        "2" => "shift+",
+        "5" => "ctrl+",
+        _ => return None,
+    };
+    match modifiers.next() {
+        None | Some("1" | "2") => Some(Event::Key(format!("{prefix}{letter}"))),
+        _ => None, // ignore key releases
+    }
+}
+
 fn split_params(params: &str) -> (String, u128) {
     let parts: Vec<&str> = params.split(';').collect();
     let base = if parts[0].is_empty() { "1".to_string() } else { parts[0].to_string() };
@@ -338,6 +361,15 @@ mod tests {
     #[test]
     fn ctrl_j_and_ctrl_k() {
         assert_eq!(KeyDecoder::new().feed(b"\x0a\x0b"), vec![key("ctrl+j"), key("ctrl+k")]);
+    }
+
+    #[test]
+    fn csi_u_preview_shortcuts_ignore_releases() {
+        let input = b"\x1b[106;5u\x1b[107;5u\x1b[106:74;2u\x1b[75;2:2u\x1b[107;2:3uJK";
+        assert_eq!(
+            KeyDecoder::new().feed(input),
+            vec![key("ctrl+j"), key("ctrl+k"), key("shift+j"), key("shift+k"), text("J"), text("K")],
+        );
     }
 
     #[test]

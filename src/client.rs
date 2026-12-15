@@ -162,18 +162,22 @@ impl HerdrClient {
         pyjson::loads(&text).map_err(|_| Transport::Value)
     }
 
-    fn cli(&self, args: &[String]) -> Result<Value> {
+    fn run_cli(&self, args: &[String]) -> Result<crate::proc::Output> {
         let mut argv = vec![self.bin_path.clone()];
         argv.extend(args.iter().cloned());
-        let joined = args.join(" ");
-        let output = match crate::proc::run(&argv, self.timeout + 4.0) {
-            Ok(output) => output,
+        match crate::proc::run(&argv, self.timeout + 4.0) {
+            Ok(output) => Ok(output),
             Err(crate::proc::RunError::Spawn(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(HerdrError::new("herdr binary not found (set HERDR_BIN_PATH)"));
+                Err(HerdrError::new("herdr binary not found (set HERDR_BIN_PATH)"))
             }
-            Err(crate::proc::RunError::Spawn(error)) => return Err(HerdrError::os(&error)),
-            Err(crate::proc::RunError::Timeout) => return Err(HerdrError::new(format!("herdr {} timed out", joined))),
-        };
+            Err(crate::proc::RunError::Spawn(error)) => Err(HerdrError::os(&error)),
+            Err(crate::proc::RunError::Timeout) => Err(HerdrError::new(format!("herdr {} timed out", args.join(" ")))),
+        }
+    }
+
+    fn cli(&self, args: &[String]) -> Result<Value> {
+        let output = self.run_cli(args)?;
+        let joined = args.join(" ");
         let out = String::from_utf8_lossy(&output.stdout);
         let out = pystr::strip(&out);
         if out.is_empty() {
@@ -211,25 +215,33 @@ impl HerdrClient {
         }
     }
 
-    /// Run a request over the socket, falling back to the CLI.
-    pub fn call(&mut self, method: &str, params: Value, cli_args: &[&str]) -> Result<Map> {
+    /// Return None when the caller should use the CLI instead.
+    fn try_socket(&mut self, method: &str, params: &Value) -> Option<Result<Map>> {
         if self.socket_only {
             if self.socket_path.is_none() {
-                return Err(HerdrError::new("background naming requires HERDR_SOCKET_PATH"));
+                return Some(Err(HerdrError::new("background naming requires HERDR_SOCKET_PATH")));
             }
-            return match self.socket_call(method, &params) {
+            return Some(match self.socket_call(method, params) {
                 Ok(response) => HerdrClient::unwrap(response),
                 Err(error) => Err(HerdrError::new(error.message())),
-            };
+            });
         }
         if self.socket_ok {
-            match self.socket_call(method, &params) {
-                Ok(response) => return HerdrClient::unwrap(response),
-                Err(Transport::Herdr(error)) => return Err(error),
+            match self.socket_call(method, params) {
+                Ok(response) => return Some(HerdrClient::unwrap(response)),
+                Err(Transport::Herdr(error)) => return Some(Err(error)),
                 // Transport-level failure only: the server may have restarted
                 // or handed off. Stop trusting the socket and use the CLI.
                 Err(_) => self.socket_ok = false,
             }
+        }
+        None
+    }
+
+    /// Run a request over the socket, falling back to the CLI.
+    pub fn call(&mut self, method: &str, params: Value, cli_args: &[&str]) -> Result<Map> {
+        if let Some(result) = self.try_socket(method, &params) {
+            return result;
         }
         let args: Vec<String> = cli_args.iter().map(|s| s.to_string()).collect();
         HerdrClient::unwrap(self.cli(&args)?)
@@ -285,18 +297,23 @@ impl HerdrClient {
     }
 
     pub fn read_pane(&mut self, pane_id: &str, lines: i64, source: &str) -> Result<String> {
-        let count = lines.to_string();
-        let result = self.call(
-            "pane.read",
-            dict(&[("pane_id", Value::str(pane_id)), ("source", Value::str(source)), ("lines", Value::Int(lines as i128))]),
-            &["pane", "read", pane_id, "--source", source, "--lines", &count],
-        )?;
-        if let Some(Value::Dict(read)) = result.get("read") {
-            if let Some(Value::Str(text)) = read.get("text") {
-                return Ok(text.clone());
-            }
+        let params = dict(&[("pane_id", Value::str(pane_id)), ("source", Value::str(source)), ("lines", Value::Int(lines as i128))]);
+        if let Some(result) = self.try_socket("pane.read", &params) {
+            let result = result?;
+            let text = result.get("read").and_then(|read| read.get("text").as_str());
+            return Ok(text.unwrap_or("").to_owned());
         }
-        Ok(String::new())
+
+        // Unlike the other CLI commands, pane read prints terminal text.
+        let cli_source = source.replace('_', "-");
+        let args = ["pane", "read", pane_id, "--source", &cli_source, "--lines", &lines.to_string(), "--raw"].map(str::to_owned);
+        let output = self.run_cli(&args)?;
+        if !output.success {
+            let error = String::from_utf8_lossy(&output.stderr);
+            let error = pystr::strip(&error);
+            return Err(HerdrError::new(if error.is_empty() { "herdr pane read failed" } else { error }));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn process_info(&mut self, pane_id: &str) -> Result<Value> {
@@ -874,6 +891,21 @@ mod tests {
         std::fs::write(&bin, format!("#!/bin/sh\necho '{}'\n", output)).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn pane_read_over_the_cli_uses_raw_output_and_cli_source_spelling() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = testutil::env_lock();
+        let dir = TempDir::new();
+        let bin = dir.path().join("fake-herdr");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$*\" = 'pane read w1:p1 --source recent-unwrapped --lines 200 --raw' ] || exit 1\nprintf '  hello\\nworld\\n'\n",
+        ).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut client = client(&dir.path().join("absent.sock"), &bin.to_string_lossy());
+        assert_eq!(client.read_pane("w1:p1", 200, "recent_unwrapped").unwrap(), "  hello\nworld\n");
     }
 
     #[test]
