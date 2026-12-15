@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.1 (Zeppelinpp fork)
+
+- Nest linked worktrees under their primary Space on both switcher pages.
+  Search keeps the worktree and Space headings for matching sessions.
+- Hide the `user@host:` prefix of shell titles in Terminals. The full title
+  is still searchable.
+
 ## 0.15.0 (Zeppelinpp fork)
 
 - Add the opt-in `switcher` layout with separate Agents and Terminals pages,
