@@ -58,7 +58,7 @@ quick switcher, for the terminal.
 ## Install
 
 ```bash
-herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.0
+herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.1
 ```
 
 To enable the two pages, add this to `config.json` in the directory printed by
@@ -429,7 +429,8 @@ Agents show the reported conversation title, with the terminal or tab title as
 a fallback. Tab names are searchable without appearing after the title. Space
 headings show the worktree branch when present. Terminals lists every pane
 without a detected agent, including unnamed panes and shells sharing a tab with
-an agent. Titles are searchable.
+an agent. Shell titles such as `user@host: ~/project` display as `~/project`;
+the full title is still searchable.
 The right side previews the selected pane whenever the popup is wide enough;
 `Ctrl+O` toggles it. The switcher uses its two pages in place of `scope` and
 plugin action rows.

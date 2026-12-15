@@ -573,6 +573,17 @@ pub fn build_terminal_items(snapshot: &Value) -> Vec<Item> {
     build_panes(snapshot, true)
 }
 
+/// Shells often set the title to `user@host: directory`. Keep the directory
+/// without treating a colon in a custom title or Windows path as a prefix.
+fn terminal_display_title(title: &str) -> &str {
+    let Some((prefix, rest)) = title.split_once(':') else { return title };
+    let Some((user, host)) = prefix.split_once('@') else { return title };
+    let shell_prefix = [user, host].into_iter().all(|part| {
+        !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    });
+    if shell_prefix { rest.trim_start() } else { title }
+}
+
 fn build_panes(snapshot: &Value, terminals: bool) -> Vec<Item> {
     let workspaces = snapshot.get("workspaces").list_or_empty();
     let tabs = snapshot.get("tabs").list_or_empty();
@@ -619,7 +630,13 @@ fn build_panes(snapshot: &Value, terminals: bool) -> Vec<Item> {
             let cwd = shorten_path(&first(&[pane.get("foreground_cwd"), pane.get("cwd")]));
             let terminal_title = first(&[pane.get("terminal_title_stripped"), pane.get("title")]);
             let (title, alternatives) = if terminals {
-                let title = first_str(&[&terminal_title, &pane_label, &tab_label, pyos::basename(&cwd), "Terminal"]);
+                let title = first_str(&[
+                    terminal_display_title(&terminal_title),
+                    &pane_label,
+                    &tab_label,
+                    pyos::basename(&cwd),
+                    "Terminal",
+                ]);
                 (title, vec![pane_label, tab_label])
             } else {
                 (pane_label, vec![tab_label])
@@ -923,6 +940,26 @@ mod tests {
         assert_eq!(named.title, "server logs");
         assert_eq!(named.detail, "server");
         assert_eq!(named.key, "pane:w1:p7");
+    }
+
+    #[test]
+    fn terminal_rows_hide_shell_host_prefixes_but_keep_search_terms() {
+        let snapshot = pyjson::loads(r#"{
+            "panes": [
+                {"pane_id": "p1", "tab_id": "t1", "terminal_title_stripped": "dev@build-host.local: ~/work/app"},
+                {"pane_id": "p2", "tab_id": "t1", "title": "Logs: /srv/app"},
+                {"pane_id": "p3", "tab_id": "t1", "title": "C:\\work\\app"},
+                {"pane_id": "p4", "tab_id": "t1", "label": "Server", "title": "dev@build-host.local:"}
+            ]
+        }"#).unwrap();
+
+        let rows = build_terminal_items(&snapshot);
+        let shell = pane(&rows, "p1");
+        assert_eq!(shell.title, "~/work/app");
+        assert!(shell.fields.iter().any(|field| field == "dev@build-host.local: ~/work/app"));
+        assert_eq!(pane(&rows, "p2").title, "Logs: /srv/app");
+        assert_eq!(pane(&rows, "p3").title, r"C:\work\app");
+        assert_eq!(pane(&rows, "p4").title, "Server");
     }
 
     #[test]
