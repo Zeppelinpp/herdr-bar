@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.2 (Zeppelinpp fork)
+
+- Scroll the switcher preview with `Shift+J` / `Shift+K`, or use the mouse
+  wheel over the preview. `Ctrl+J` / `Ctrl+K` still moves through the list.
+- Wrap agent output to the preview width and keep terminal output in its
+  original rows. Scrolling up holds the current snapshot until you return to
+  the bottom, where the preview follows new output again.
+- Read raw terminal text when the preview falls back to the Herdr CLI.
+
 ## 0.15.1 (Zeppelinpp fork)
 
 - Nest linked worktrees under their primary Space on both switcher pages.
