@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.4 (Zeppelinpp fork)
+
+- Read switcher previews without scrolling the selected agent’s terminal.
+  The preview still uses the available terminal scrollback.
+
 ## 0.15.3 (Zeppelinpp fork)
 
 - Keep list navigation responsive while Herdr refreshes the session or reads

@@ -58,7 +58,7 @@ quick switcher, for the terminal.
 ## Install
 
 ```bash
-herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.3
+herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.4
 ```
 
 To enable the two pages, add this to `config.json` in the directory printed by
@@ -437,9 +437,10 @@ that send plain text) scroll the preview up or down without changing the
 selected row. The mouse wheel scrolls the column under the pointer. The
 preview follows new output at the bottom and holds its snapshot while you
 read older output. Agent output wraps to the column width; terminal output
-keeps its original rows. How far you can scroll depends on what Herdr can
-read from the pane. The switcher uses its two pages in place of `scope`
-and plugin action rows.
+keeps its original rows. You can scroll through the output available in the
+pane's terminal snapshot and scrollback. The preview never scrolls an agent's
+own interface to collect more history. The switcher uses its two pages in place
+of `scope` and plugin action rows.
 
 ## Configuring
 
