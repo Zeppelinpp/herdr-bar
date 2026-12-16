@@ -1,7 +1,7 @@
 //! The bar itself: state, key handling, and the draw loop.
 
 use crate::age::{elapsed_seconds_many, pid_for};
-use crate::client::{HerdrClient, Result};
+use crate::client::{HerdrClient, HerdrError, Result};
 use crate::config::Config;
 use crate::fuzzy::{match_prepared, split_query, Match, Term};
 use crate::fxhash::FxHashMap;
@@ -22,6 +22,7 @@ use crate::textutil::{pad, sanitize};
 use crate::theme::Theme;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 /// The filters, in `tab` order. "action" only exists with the action rows,
@@ -56,6 +57,7 @@ pub const TITLE_BONUS: i64 = 40;
 pub const PREVIEW_DEBOUNCE: f64 = 0.07;
 pub const PREVIEW_TTL: f64 = 1.5;
 const PREVIEW_HISTORY_LINES: i64 = 200;
+const READ_POLL_INTERVAL: f64 = 0.016;
 pub const ESC_TIMEOUT: f64 = 0.04;
 pub const STATUS_TTL: f64 = 2.5;
 
@@ -183,6 +185,51 @@ impl Pool {
     }
 }
 
+/// One read in flight, polled without waiting so a slow Herdr response cannot hold up input.
+struct ReadJob<K, T> {
+    key: K,
+    thread: JoinHandle<(HerdrClient, T)>,
+}
+
+impl<K, T: Send + 'static> ReadJob<K, T> {
+    fn start(client: &HerdrClient, key: K, read: impl FnOnce(&mut HerdrClient) -> T + Send + 'static) -> std::io::Result<Self> {
+        let mut client = client.clone();
+        let thread = thread::Builder::new().spawn(move || {
+            let result = read(&mut client);
+            (client, result)
+        })?;
+        Ok(Self { key, thread })
+    }
+
+    fn poll(job: &mut Option<Self>, client: &mut HerdrClient) -> Option<(K, T)> {
+        if !job.as_ref()?.thread.is_finished() {
+            return None;
+        }
+        let Self { key, thread } = job.take()?;
+        let (used_client, result) = thread.join().ok()?;
+        client.remember_transport(&used_client);
+        Some((key, result))
+    }
+}
+
+struct SnapshotRead {
+    answer: Vec<u8>,
+    pool: Result<Option<Pool>>,
+}
+
+impl SnapshotRead {
+    fn fetch(client: &mut HerdrClient, mut answer: Vec<u8>, config: &Config) -> Self {
+        let pool = client.snapshot_since(&mut answer).map(|snapshot| snapshot.map(|value| Pool::build(&value, config)));
+        Self { answer, pool }
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct PreviewKey {
+    pane_id: String,
+    source: &'static str,
+}
+
 pub struct Bar {
     pub client: HerdrClient,
     pub config: Config,
@@ -219,9 +266,12 @@ pub struct Bar {
     pub rename_cursor: usize,
     /// Herdr's answer the pool was last built from (see `snapshot_since`).
     snapshot_answer: Vec<u8>,
-    preview_cache: HashMap<String, (f64, Vec<String>)>,
-    preview_pending: Option<(String, f64)>,
-    preview_target: Option<String>,
+    // The key says whether the result is still current after an explicit refresh.
+    refresh_job: Option<ReadJob<bool, SnapshotRead>>,
+    preview_cache: HashMap<PreviewKey, (f64, Vec<String>)>,
+    preview_pending: Option<(PreviewKey, f64)>,
+    preview_job: Option<ReadJob<PreviewKey, Vec<String>>>,
+    preview_target: Option<PreviewKey>,
     preview_start: Option<isize>,
     preview_scroll: render::PreviewScroll,
     ages: HashMap<String, Option<(f64, f64)>>,
@@ -268,8 +318,10 @@ impl Bar {
             rename_text: String::new(),
             rename_cursor: 0,
             snapshot_answer: Vec::new(),
+            refresh_job: None,
             preview_cache: HashMap::new(),
             preview_pending: None,
+            preview_job: None,
             preview_target: None,
             preview_start: None,
             preview_scroll: render::PreviewScroll::default(),
@@ -313,16 +365,44 @@ impl Bar {
         Ok(())
     }
 
+    /// Refresh immediately after a rename or close, which needs the changed rows now.
     pub fn refresh(&mut self, force: bool) {
-        match self.client.snapshot_since(&mut self.snapshot_answer) {
-            Ok(Some(snapshot)) => {
-                self.apply(&snapshot, force);
-                crate::par::drop_aside(snapshot, self.pool.len() >= crate::par::MIN_PARALLEL);
-            }
+        if let Some(job) = &mut self.refresh_job {
+            job.key = false;
+        }
+        let answer = std::mem::take(&mut self.snapshot_answer);
+        let snapshot = SnapshotRead::fetch(&mut self.client, answer, &self.config);
+        self.apply_refresh(snapshot, force);
+    }
+
+    fn apply_refresh(&mut self, snapshot: SnapshotRead, force: bool) {
+        self.snapshot_answer = snapshot.answer;
+        match snapshot.pool {
+            Ok(Some(pool)) => self.install(pool, force),
             Ok(None) => self.reapply(force),
             Err(error) => {
                 self.flash(error.message);
                 self.last_refresh = monotonic();
+            }
+        }
+    }
+
+    fn refresh_deadline(&self) -> f64 {
+        self.last_refresh + self.config.refresh_ms as f64 / 1000.0
+    }
+
+    fn pump_refresh(&mut self) {
+        if let Some((current, snapshot)) = ReadJob::poll(&mut self.refresh_job, &mut self.client) {
+            if current {
+                self.apply_refresh(snapshot, false);
+            }
+        }
+        if self.refresh_job.is_none() && monotonic() >= self.refresh_deadline() {
+            let answer = std::mem::take(&mut self.snapshot_answer);
+            let config = self.config.clone();
+            match ReadJob::start(&self.client, true, move |client| SnapshotRead::fetch(client, answer, &config)) {
+                Ok(job) => self.refresh_job = Some(job),
+                Err(error) => self.apply_refresh(SnapshotRead { answer: Vec::new(), pool: Err(HerdrError::os(&error)) }, false),
             }
         }
     }
@@ -337,10 +417,6 @@ impl Bar {
         let keep = if self.rows.is_empty() || force { None } else { Some(self.selected_item().key.clone()) };
         self.last_refresh = monotonic();
         self.reselect(keep);
-    }
-
-    fn apply(&mut self, snapshot: &Value, force: bool) {
-        self.install(Pool::build(snapshot, &self.config), force);
     }
 
     fn install(&mut self, pool: Pool, force: bool) {
@@ -1026,13 +1102,23 @@ impl Bar {
         self.preview_pane(self.rows.get(self.selected).map(|row| row.item))
     }
 
+    fn preview_key(&self, item: Option<usize>) -> Option<PreviewKey> {
+        let pane_id = self.preview_pane(item)?.to_owned();
+        let source = match (self.config.is_switcher(), self.scope) {
+            (true, "agent") => "recent_unwrapped",
+            (true, _) => "recent",
+            _ => "visible",
+        };
+        Some(PreviewKey { pane_id, source })
+    }
+
     fn scroll_preview(&mut self, rows: isize) -> bool {
         let selected = self.selected_preview_pane();
         if !self.preview_enabled || self.preview_start.is_none() || selected.is_none() {
             return false;
         }
         // Selection may have moved in the same input batch, before its preview was drawn.
-        if selected == self.preview_target.as_deref() {
+        if selected == self.preview_target.as_ref().map(|target| target.pane_id.as_str()) {
             self.preview_scroll.scroll_by(rows);
             if self.preview_scroll.is_paused() {
                 self.preview_pending = None;
@@ -1043,8 +1129,8 @@ impl Bar {
     }
 
     fn preview_lines(&mut self, item: Option<usize>) -> (Vec<String>, bool) {
-        let Some(pane_id) = self.preview_pane(item).map(str::to_owned) else { return (Vec::new(), false) };
-        let cached = self.preview_cache.get(&pane_id);
+        let Some(key) = self.preview_key(item) else { return (Vec::new(), false) };
+        let cached = self.preview_cache.get(&key);
         let now = monotonic();
         if let Some((taken, lines)) = cached {
             // Keep the current snapshot while the user is reading older output.
@@ -1053,37 +1139,48 @@ impl Bar {
             }
         }
         let lines = cached.map(|(_, lines)| lines.clone()).unwrap_or_default();
-        if self.preview_pending.as_ref().map(|(p, _)| *p != pane_id).unwrap_or(true) {
-            self.preview_pending = Some((pane_id, now + PREVIEW_DEBOUNCE));
+        if self.preview_pending.as_ref().is_none_or(|(queued, _)| *queued != key)
+            && self.preview_job.as_ref().is_none_or(|job| job.key != key)
+        {
+            self.preview_pending = Some((key, now + PREVIEW_DEBOUNCE));
         }
         (lines, true)
     }
 
-    fn pump_preview(&mut self, height: isize) {
-        let Some((pane_id, due)) = self.preview_pending.clone() else { return };
-        if monotonic() < due {
+    fn store_preview(&mut self, key: PreviewKey, lines: Vec<String>) {
+        if self.preview_target.as_ref() != Some(&key) || !self.preview_scroll.is_paused() {
+            self.preview_cache.insert(key, (monotonic(), lines));
+            self.dirty = true;
+        }
+    }
+
+    fn pump_preview(&mut self) {
+        if let Some((key, lines)) = ReadJob::poll(&mut self.preview_job, &mut self.client) {
+            self.store_preview(key, lines);
+        }
+        if self.preview_job.is_some() || self.preview_pending.as_ref().is_none_or(|(_, due)| monotonic() < *due) {
             return;
         }
-        self.preview_pending = None;
-        let (source, count) = if self.config.is_switcher() {
-            if !self.preview_enabled
-                || self.selected_preview_pane() != Some(pane_id.as_str())
-                || self.preview_target.as_deref() != Some(pane_id.as_str())
-            {
-                return;
-            }
-            let source = if self.scope == "agent" { "recent_unwrapped" } else { "recent" };
-            (source, PREVIEW_HISTORY_LINES)
-        } else {
-            ("visible", height.max(4) as i64)
-        };
-        let text = self.client.read_pane(&pane_id, count, source).unwrap_or_default();
-        let mut lines: Vec<String> = pystr::splitlines(&text).iter().map(|line| sanitize(line, " ")).collect();
-        while lines.last().map(|l| pystr::strip(l).is_empty()).unwrap_or(false) {
-            lines.pop();
+        let (key, _) = self.preview_pending.take().unwrap();
+        if !self.preview_enabled
+            || self.preview_target.as_ref() != Some(&key)
+            || self.selected_preview_pane() != Some(key.pane_id.as_str())
+        {
+            return;
         }
-        self.preview_cache.insert(pane_id, (monotonic(), lines));
-        self.dirty = true;
+        let count = if key.source == "visible" { self.list_height.max(4) as i64 } else { PREVIEW_HISTORY_LINES };
+        let request = key.clone();
+        match ReadJob::start(&self.client, key.clone(), move |client| {
+            let text = client.read_pane(&request.pane_id, count, request.source).unwrap_or_default();
+            let mut lines: Vec<String> = pystr::splitlines(&text).iter().map(|line| sanitize(line, " ")).collect();
+            while lines.last().is_some_and(|line| pystr::strip(line).is_empty()) {
+                lines.pop();
+            }
+            lines
+        }) {
+            Ok(job) => self.preview_job = Some(job),
+            Err(_) => self.store_preview(key, Vec::new()),
+        }
     }
 
     // -- running time -------------------------------------------------------
@@ -1211,9 +1308,10 @@ impl Bar {
 
         let selected = self.rows.get(self.selected).map(|row| row.item);
         self.preview_start = (switcher && layout.preview_width > 0).then_some(2 + layout.list_width);
-        let preview_target = self.preview_start.and_then(|_| self.preview_pane(selected)).map(str::to_owned);
+        let preview_target = (layout.preview_width > 0).then(|| self.preview_key(selected)).flatten();
         if preview_target != self.preview_target {
             self.preview_target = preview_target;
+            self.preview_pending = None;
             self.preview_scroll = render::PreviewScroll::default();
         }
         let mut preview_body: Vec<String> = Vec::new();
@@ -1411,10 +1509,8 @@ impl Bar {
                 self.invalidate();
             }
             let now = monotonic();
-            if now - self.last_refresh >= self.config.refresh_ms as f64 / 1000.0 {
-                self.refresh(false);
-            }
-            self.pump_preview(self.list_height);
+            self.pump_refresh();
+            self.pump_preview();
             self.pump_ages();
             if self.status.as_deref().map(|s| !s.is_empty()).unwrap_or(false) && now >= self.status_until {
                 self.status = None;
@@ -1482,8 +1578,12 @@ impl Bar {
             // still takes any input that is already waiting first.
             return 0.0;
         }
-        let mut deadline = self.last_refresh + self.config.refresh_ms as f64 / 1000.0;
-        if let Some((_, due)) = &self.preview_pending {
+        // Poll replies only while a read is in flight; terminal input can wake us sooner.
+        let poll_at = now + READ_POLL_INTERVAL;
+        let mut deadline = if self.refresh_job.is_some() { poll_at } else { self.refresh_deadline() };
+        if self.preview_job.is_some() {
+            deadline = deadline.min(poll_at);
+        } else if let Some((_, due)) = &self.preview_pending {
             deadline = deadline.min(*due);
         }
         if let Some(escape) = escape_deadline {
@@ -2193,16 +2293,15 @@ mod tests {
         let frame = t.bar.compose(70, 14);
         assert!(crate::textutil::strip_ansi(&frame[1]).contains("Agents │ Terminals"));
         assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│ Fix queue timeout")));
-        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w1:p1");
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0.pane_id, "w1:p1");
 
         assert_eq!(press(&mut t.bar, &[b"\t"]), None);
         assert_eq!(t.bar.query, "queue");
         assert_eq!(titles(&t.bar), ["Mercury", "Queue logs"]);
         let frame = t.bar.compose(70, 14);
         assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│ Queue logs")));
-        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w1:p2");
-        t.bar.preview_pending.as_mut().unwrap().1 = 0.0;
-        t.bar.pump_preview(t.bar.list_height);
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0.pane_id, "w1:p2");
+        settle_preview(&mut t.bar);
         assert_eq!(t.fake.calls("read"), [vec!["read", "w1:p2", "recent"]]);
         assert_eq!(press(&mut t.bar, &[b"\x15"]), None);
         assert_eq!(t.bar.switcher_page_name(), "Terminals");
@@ -2282,7 +2381,7 @@ mod tests {
         assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Queue logs"]);
         assert_eq!(t.bar.selected_item().pane_id.as_deref(), Some("w3:p2"));
         t.bar.compose(100, 16);
-        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0, "w3:p2");
+        assert_eq!(t.bar.preview_pending.as_ref().unwrap().0.pane_id, "w3:p2");
         assert_eq!(press(&mut t.bar, &[b"\x15"]), None);
         assert_eq!(titles(&t.bar), ["Project", "Project shell", "Fix queue", "Queue logs", "Standalone worktree", "Standalone shell"]);
         assert_eq!(t.bar.rows[4].tree, Tree::SpaceHeader);
@@ -2389,7 +2488,7 @@ mod tests {
         drop(list);
         let mut t = tree_bar();
         t.bar.selected = t.bar.rows.iter().position(|row| t.bar.pool[row.item].key == "w2:p2").unwrap();
-        t.bar.apply(&snapshot, false);
+        t.bar.install(Pool::build(&snapshot, &t.bar.config), false);
         assert_eq!(t.bar.selected_item().key, expected);
         assert_ne!(t.bar.rows[t.bar.selected].tree, Tree::Header);
     }
@@ -3273,7 +3372,8 @@ mod tests {
         assert_eq!(t.bar.selected, 1);
 
         t.fake.set(|state| state.preview = format!("{text}output 13\n"));
-        t.bar.preview_cache.get_mut("w1:p1").unwrap().0 = 0.0;
+        let key = t.bar.preview_target.as_ref().unwrap();
+        t.bar.preview_cache.get_mut(key).unwrap().0 = 0.0;
         assert_eq!(t.bar.compose(70, 14), older);
         assert!(t.bar.preview_pending.is_none(), "older output stays put while scrolling");
         press(&mut t.bar, &[b"\x1b[106;2u"]);
@@ -3313,17 +3413,17 @@ mod tests {
     #[test]
     fn preview_is_debounced_then_cached() {
         let mut t = bar();
-        let item = t.bar.items().iter().position(|i| i.pane_id.is_some()).unwrap();
-        let pane_id = t.bar.pool[item].pane_id.clone().unwrap();
+        t.bar.selected = t.bar.rows.iter().position(|row| t.bar.pool[row.item].pane_id.is_some()).unwrap();
+        let item = t.bar.rows[t.bar.selected].item;
+        t.bar.compose(140, 14);
         let (lines, loading) = t.bar.preview_lines(Some(item));
         assert!(loading);
         assert!(lines.is_empty());
-        t.bar.preview_pending = Some((pane_id, 0.0));
-        t.bar.pump_preview(10);
+        settle_preview(&mut t.bar);
         let (lines, loading) = t.bar.preview_lines(Some(item));
         assert!(!loading);
         assert!(lines.join("\n").contains("Ready"));
-        t.bar.pump_preview(10);
+        t.bar.pump_preview();
         assert_eq!(t.fake.calls("read").len(), 1);
     }
 
@@ -3343,15 +3443,25 @@ mod tests {
     const SIZES: &[(isize, isize)] =
         &[(40, 6), (56, 8), (72, 10), (80, 24), (96, 12), (110, 20), (140, 30), (200, 40), (30, 5), (24, 4)];
 
+    #[cfg(unix)]
+    fn settle_preview(bar: &mut Bar) {
+        if let Some((_, due)) = &mut bar.preview_pending {
+            *due = 0.0;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        bar.pump_preview();
+        while bar.preview_job.is_some() {
+            assert!(Instant::now() < deadline, "preview did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            bar.pump_preview();
+        }
+    }
+
     /// One draw, then the preview and running times the loop would fetch.
     #[cfg(unix)]
     fn settle(bar: &mut Bar, width: isize, height: isize) {
         bar.compose(width, height);
-        if let Some((pane, _)) = bar.preview_pending.clone() {
-            bar.preview_pending = Some((pane, 0.0)); // skip the debounce
-        }
-        let height = bar.list_height;
-        bar.pump_preview(height);
+        settle_preview(bar);
         while !bar.age_queue.is_empty() {
             bar.pump_ages();
         }

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -27,7 +27,15 @@ struct Shared {
     plugin_root: String,
     plugins: Option<Value>,
     preview: String,
+    previews_by_pane: Value,
     pane_pids: Value,
+    held_reply: Mutex<Option<HeldReply>>,
+}
+
+struct HeldReply {
+    method: &'static str,
+    arrived: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
 }
 
 pub struct Herdr {
@@ -61,7 +69,9 @@ impl Herdr {
             plugin_root: plugin_root.to_string(),
             plugins,
             preview: machine.get("preview_text").as_str().unwrap_or("").to_string(),
+            previews_by_pane: machine.get("previews_by_pane").clone(),
             pane_pids: machine.get("pane_pids").clone(),
+            held_reply: Mutex::new(None),
         });
         let accept = {
             let shared = shared.clone();
@@ -85,6 +95,16 @@ impl Herdr {
 
     pub fn set_event_interval(&self, seconds: Option<f64>) {
         self.shared.interval.store(seconds.map(f64::to_bits).unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Hold the next response to this method until the test releases it.
+    pub fn hold_reply(&self, method: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (arrived, arrival) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let mut held = self.shared.held_reply.lock().unwrap();
+        assert!(held.is_none());
+        *held = Some(HeldReply { method, arrived, release });
+        (arrival, resume)
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -170,13 +190,29 @@ fn serve(shared: &Shared, mut conn: UnixStream) {
     }
     let answer = answer(shared, &mut state.data, &method, &params);
     drop(state);
+    let held = {
+        let mut held = shared.held_reply.lock().unwrap();
+        if held.as_ref().is_some_and(|reply| reply.method == method) {
+            held.take()
+        } else {
+            None
+        }
+    };
+    if let Some(reply) = held {
+        let _ = reply.arrived.send(());
+        let _ = reply.release.recv();
+    }
     let _ = conn.write_all(&answer);
 }
 
 fn answer(shared: &Shared, data: &mut Value, method: &str, params: &Value) -> Vec<u8> {
     match method {
         "session.snapshot" => encode(obj("snapshot", data.clone())),
-        "pane.read" => encode(obj("read", obj("text", Value::str(shared.preview.clone())))),
+        "pane.read" => {
+            let pane_id = params.get("pane_id").as_str().unwrap_or("");
+            let text = shared.previews_by_pane.get(pane_id).as_str().unwrap_or(&shared.preview);
+            encode(obj("read", obj("text", Value::str(text))))
+        }
         "pane.process_info" => {
             let pid = params.get("pane_id").as_str().map(|p| shared.pane_pids.get(p).clone()).unwrap_or(Value::Null);
             let info = if pid.truthy() { obj("shell_pid", pid) } else { Value::Dict(Map::new()) };

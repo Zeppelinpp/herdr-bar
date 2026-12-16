@@ -125,6 +125,11 @@ impl HerdrClient {
         self.socket_ok
     }
 
+    /// Keep the CLI fallback if a read on a clone lost its socket connection.
+    pub(crate) fn remember_transport(&mut self, other: &Self) {
+        self.socket_ok &= other.socket_ok;
+    }
+
     // -- transports ---------------------------------------------------------
 
     fn socket_usable(&self) -> bool {

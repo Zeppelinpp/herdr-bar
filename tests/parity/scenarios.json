@@ -15,7 +15,7 @@
    "4108": "08:30"
   },
   "exit_timeout": 10.0,
-  "first_settle": 0.6,
+  "first_settle": 1.25,
   "pane_pids": {
    "w1:p1": 4101,
    "w1:p2": 4102,

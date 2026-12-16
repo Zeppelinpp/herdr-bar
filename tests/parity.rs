@@ -38,6 +38,8 @@ mod unicode_tables;
 mod herdr;
 #[path = "parity/machine.rs"]
 mod machine;
+#[path = "parity/navigation.rs"]
+mod navigation;
 #[path = "parity/output.rs"]
 mod output;
 #[path = "parity/runners.rs"]
