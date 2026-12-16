@@ -58,7 +58,7 @@ quick switcher, for the terminal.
 ## Install
 
 ```bash
-herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.2
+herdr plugin install Zeppelinpp/herdr-bar --ref v0.15.3
 ```
 
 To enable the two pages, add this to `config.json` in the directory printed by

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.3 (Zeppelinpp fork)
+
+- Keep list navigation responsive while Herdr refreshes the session or reads
+  the selected pane’s preview.
+
 ## 0.15.2 (Zeppelinpp fork)
 
 - Scroll the switcher preview with `Shift+J` / `Shift+K`, or use the mouse
