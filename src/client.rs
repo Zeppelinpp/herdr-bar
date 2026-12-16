@@ -301,9 +301,18 @@ impl HerdrClient {
         self.snapshot().map(Some)
     }
 
-    pub fn read_pane(&mut self, pane_id: &str, lines: i64, source: &str) -> Result<String> {
-        let params = dict(&[("pane_id", Value::str(pane_id)), ("source", Value::str(source)), ("lines", Value::Int(lines as i128))]);
-        if let Some(result) = self.try_socket("pane.read", &params) {
+    pub fn read_preview(&mut self, pane_id: &str, lines: i64, source: &str) -> Result<String> {
+        // Herdr may send wheel events to an idle agent to recover its alternate-screen
+        // history for a recent text read. ANSI only reads the available terminal snapshot.
+        let history = matches!(source, "recent" | "recent_unwrapped");
+        let mut params = Map::new();
+        params.insert("pane_id", Value::str(pane_id));
+        params.insert("source", Value::str(source));
+        params.insert("lines", Value::Int(lines as i128));
+        if history {
+            params.insert("format", Value::str("ansi"));
+        }
+        if let Some(result) = self.try_socket("pane.read", &Value::Dict(params)) {
             let result = result?;
             let text = result.get("read").and_then(|read| read.get("text").as_str());
             return Ok(text.unwrap_or("").to_owned());
@@ -311,7 +320,12 @@ impl HerdrClient {
 
         // Unlike the other CLI commands, pane read prints terminal text.
         let cli_source = source.replace('_', "-");
-        let args = ["pane", "read", pane_id, "--source", &cli_source, "--lines", &lines.to_string(), "--raw"].map(str::to_owned);
+        let mut args = ["pane", "read", pane_id, "--source", &cli_source, "--lines", &lines.to_string(), "--raw"]
+            .map(str::to_owned)
+            .to_vec();
+        if history {
+            args.extend(["--format".into(), "ansi".into()]);
+        }
         let output = self.run_cli(&args)?;
         if !output.success {
             let error = String::from_utf8_lossy(&output.stderr);
@@ -743,7 +757,7 @@ mod tests {
         let path = testutil::socket_path();
         let requests = serve(&path, ok);
         let mut client = client(&path, "/nonexistent");
-        assert_eq!(client.read_pane("w1:p1", 12, "visible").unwrap(), "hello\nworld");
+        assert_eq!(client.read_preview("w1:p1", 12, "visible").unwrap(), "hello\nworld");
         assert_eq!(
             requests.lock().unwrap()[0].get("params"),
             &params(r#"{"pane_id": "w1:p1", "source": "visible", "lines": 12}"#)
@@ -899,18 +913,18 @@ mod tests {
     }
 
     #[test]
-    fn pane_read_over_the_cli_uses_raw_output_and_cli_source_spelling() {
+    fn preview_history_over_the_cli_uses_passive_ansi_reads() {
         use std::os::unix::fs::PermissionsExt;
         let _env = testutil::env_lock();
         let dir = TempDir::new();
         let bin = dir.path().join("fake-herdr");
         std::fs::write(
             &bin,
-            "#!/bin/sh\n[ \"$*\" = 'pane read w1:p1 --source recent-unwrapped --lines 200 --raw' ] || exit 1\nprintf '  hello\\nworld\\n'\n",
+            "#!/bin/sh\n[ \"$*\" = 'pane read w1:p1 --source recent-unwrapped --lines 200 --raw --format ansi' ] || exit 1\nprintf '  hello\\nworld\\n'\n",
         ).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut client = client(&dir.path().join("absent.sock"), &bin.to_string_lossy());
-        assert_eq!(client.read_pane("w1:p1", 200, "recent_unwrapped").unwrap(), "  hello\nworld\n");
+        assert_eq!(client.read_preview("w1:p1", 200, "recent_unwrapped").unwrap(), "  hello\nworld\n");
     }
 
     #[test]

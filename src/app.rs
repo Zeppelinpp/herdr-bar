@@ -1171,7 +1171,7 @@ impl Bar {
         let count = if key.source == "visible" { self.list_height.max(4) as i64 } else { PREVIEW_HISTORY_LINES };
         let request = key.clone();
         match ReadJob::start(&self.client, key.clone(), move |client| {
-            let text = client.read_pane(&request.pane_id, count, request.source).unwrap_or_default();
+            let text = client.read_preview(&request.pane_id, count, request.source).unwrap_or_default();
             let mut lines: Vec<String> = pystr::splitlines(&text).iter().map(|line| sanitize(line, " ")).collect();
             while lines.last().is_some_and(|line| pystr::strip(line).is_empty()) {
                 lines.pop();
