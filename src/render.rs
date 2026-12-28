@@ -266,20 +266,26 @@ fn status_role(status: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct RowDisplay {
+    pub show_workspace: bool,
+    pub hide_heading_status: bool,
+}
+
 pub fn render_row(
     theme: &Theme,
     item: &Item,
     row: &Row,
     width: isize,
     selected: bool,
-    show_workspace: bool,
+    display: RowDisplay,
     age: Option<f64>,
 ) -> String {
     let background = if selected { theme.selection_bg.as_str() } else { "" };
     let marker =
         if selected { Segment::new("accent", format!("{} ", SELECTED_BAR)) } else { Segment::new("", "  ") };
+    let show_status = !(display.hide_heading_status && row.tree.is_heading());
     let glyph_role = status_role(&item.status);
-    let glyph = Segment::new(glyph_role, format!("{} ", crate::theme::status_glyph(&item.status)));
     let logo = if theme.agent_icons { icons::logo_for(item.agent.as_deref()) } else { None };
     let mut leading = vec![marker];
     match row.tree {
@@ -294,11 +300,13 @@ pub fn render_row(
     if let Some(logo) = logo {
         leading.push(Segment::new(agent_role(item.agent.as_deref()), format!("{}  ", logo)));
     }
-    leading.push(glyph);
+    if show_status {
+        leading.push(Segment::new(glyph_role, format!("{} ", crate::theme::status_glyph(&item.status))));
+    }
 
     let mut meta: Vec<Vec<Segment>> = Vec::new();
     let (context, context_start) = context_label(item);
-    if show_workspace
+    if display.show_workspace
         && !item.workspace_label.is_empty()
         && item.kind != KIND_SPACE
         && pystr::lower(&item.workspace_label) != pystr::lower(&context)
@@ -328,7 +336,7 @@ pub fn render_row(
         meta.push(vec![Segment::new("muted", format_age(age))]);
     }
     let word = status_word(&item.status);
-    if !word.is_empty() {
+    if show_status && !word.is_empty() {
         let marks = field_marks(item, row, word, 0);
         meta.push(chunk(glyph_role, word, &marks));
     }
@@ -793,7 +801,8 @@ mod tests {
     }
 
     fn draw(theme: &Theme, item: &Item, row: &Row, width: isize, selected: bool, age: Option<f64>) -> String {
-        render_row(theme, item, row, width, selected, true, age)
+        let display = RowDisplay { show_workspace: true, ..RowDisplay::default() };
+        render_row(theme, item, row, width, selected, display, age)
     }
 
     /// `Row(item, found[1].get(0, ()), found[1])` for a query.

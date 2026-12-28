@@ -426,11 +426,12 @@ these in `colors.space_heading` and `colors.worktree_heading`. The arrows skip
 all headings.
 
 Agents show the reported conversation title, with the terminal or tab title as
-a fallback. Tab names are searchable without appearing after the title. Space
-headings show the worktree branch when present. Terminals lists every pane
-without a detected agent, including unnamed panes and shells sharing a tab with
-an agent. Shell titles such as `user@host: ~/project` display as `~/project`;
-the full title is still searchable.
+a fallback. Tab names are searchable without appearing after the title. On
+**Agents**, only individual agent rows show status. Space headings show the
+worktree branch when present. Terminals lists every pane without a detected
+agent, including unnamed panes and shells sharing a tab with an agent. Shell
+titles such as `user@host: ~/project` display as `~/project`; the full title is
+still searchable.
 The right side previews the selected pane whenever the popup is wide enough;
 `Ctrl+O` toggles it. `Shift+K` / `Shift+J` (uppercase `K` / `J` in terminals
 that send plain text) scroll the preview up or down without changing the

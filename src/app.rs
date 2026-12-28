@@ -15,7 +15,7 @@ use crate::mru::Recents;
 use crate::paint::Painter;
 use crate::pystr;
 use crate::pyjson::Value;
-use crate::render::{self, compute_layout, scrollbar_column, Layout, Row, Tree};
+use crate::render::{self, compute_layout, scrollbar_column, Layout, Row, RowDisplay, Tree};
 use crate::space_tree::{self, WorktreeParents};
 use crate::term::Terminal;
 use crate::textutil::{pad, sanitize};
@@ -1397,8 +1397,11 @@ impl Bar {
         }
         let marks = scrollbar_column(self.rows.len() as isize, layout.list_height, self.offset as isize, layout.list_height);
         let content_width = layout.list_width - if marks.is_empty() { 0 } else { 1 };
-        // In the tree the heading already names the workspace.
-        let show_workspace = self.workspace_count > 1 && !self.tree_layout();
+        let display = RowDisplay {
+            // In the tree the heading already names the workspace.
+            show_workspace: self.workspace_count > 1 && !self.tree_layout(),
+            hide_heading_status: self.config.is_switcher() && self.scope == "agent",
+        };
         let mut out = Vec::new();
         for index in 0..layout.list_height.max(0) {
             let position = self.offset + index as usize;
@@ -1413,7 +1416,7 @@ impl Bar {
                     &self.rows[position],
                     content_width,
                     position == self.selected,
-                    show_workspace,
+                    display,
                     age,
                 )
             };
@@ -2335,9 +2338,9 @@ mod tests {
         let snapshot = pyjson::loads(r#"{
             "focused_pane_id": "w3:p1",
             "workspaces": [
-                {"workspace_id": "w1", "label": "Project", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": false}},
+                {"workspace_id": "w1", "label": "Project", "agent_status": "working", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": false}},
                 {"workspace_id": "w2", "label": "Other Space"},
-                {"workspace_id": "w3", "label": "Fix queue", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": true, "checkout_path": "/other-dir/fix-queue"}},
+                {"workspace_id": "w3", "label": "Fix queue", "agent_status": "working", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": true, "checkout_path": "/other-dir/fix-queue"}},
                 {"workspace_id": "w4", "label": "Fix UI", "worktree": {"repo_key": "/project/.git", "is_linked_worktree": true}},
                 {"workspace_id": "w5", "label": "Standalone worktree", "worktree": {"repo_key": "/different/.git", "is_linked_worktree": true}}
             ],
@@ -2356,7 +2359,7 @@ mod tests {
             ],
             "agents": [
                 {"agent": "pi", "pane_id": "w4:p1", "tab_id": "w4:t1", "tokens": {"thread_title": "Update layout"}},
-                {"agent": "pi", "pane_id": "w3:p1", "tab_id": "w3:t1", "tokens": {"thread_title": "Debug queue timeout"}}
+                {"agent": "pi", "pane_id": "w3:p1", "tab_id": "w3:t1", "agent_status": "working", "tokens": {"thread_title": "Debug queue timeout"}}
             ]
         }"#).unwrap();
         let config = config_of(&[
@@ -2366,8 +2369,15 @@ mod tests {
         ]);
         let mut t = bar_with(snapshot, config, Recents::new(None));
         assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Debug queue timeout", "Fix UI", "Update layout"]);
-        let frame = t.bar.compose(100, 16);
-        assert!(frame.iter().any(|line| crate::textutil::strip_ansi(line).contains("│  └─")));
+        let layout = render::compute_switcher_layout(100, 16, false);
+        let rows = t.bar.list_rows(&layout);
+        let rows: Vec<_> = rows.iter().map(|line| crate::textutil::strip_ansi(line)).collect();
+        assert_eq!(rows[0].trim(), "Project");
+        assert_eq!(rows[1].trim(), "├─ Fix queue");
+        assert!(rows[2].contains("│  └─"));
+        assert!(rows[2].contains("◐ Debug queue timeout"));
+        assert!(rows[2].trim_end().ends_with("working"));
+        t.bar.compose(100, 16);
         assert_eq!(t.bar.tree_headers, 3);
         assert_eq!(row_item(&t.bar, 1).kind, KIND_SPACE);
         assert_eq!(t.bar.handle_mouse(MouseKind::Press, 2, t.bar.list_top as i128 + 2).map(|_| ()), None);
@@ -2380,6 +2390,10 @@ mod tests {
         assert_eq!(press(&mut t.bar, &[b"\t"]), None);
         assert_eq!(titles(&t.bar), ["Project", "Fix queue", "Queue logs"]);
         assert_eq!(t.bar.selected_item().pane_id.as_deref(), Some("w3:p2"));
+        let rows = t.bar.list_rows(&layout);
+        let heading = crate::textutil::strip_ansi(&rows[1]);
+        assert!(heading.contains("◐ Fix queue"));
+        assert!(heading.trim_end().ends_with("working"));
         t.bar.compose(100, 16);
         assert_eq!(t.bar.preview_pending.as_ref().unwrap().0.pane_id, "w3:p2");
         assert_eq!(press(&mut t.bar, &[b"\x15"]), None);

@@ -148,7 +148,7 @@ pub fn logo_for(agent: Option<&str>) -> Option<char> {
 mod tests {
     use super::*;
     use crate::items::{Item, ItemInit, KIND_AGENT};
-    use crate::render::{render_row, Row};
+    use crate::render::{render_row, Row, RowDisplay};
     use crate::textutil::{strip_ansi, visible_width};
     use crate::theme::Theme;
     use std::collections::BTreeMap;
@@ -211,32 +211,35 @@ mod tests {
         let item = agent_item("codex", Some("helper"));
         let helper = item.fields.iter().position(|f| f == "helper").unwrap();
         let row = row(BTreeMap::from([(helper, vec![0, 1])]));
+        let display = RowDisplay::default();
         let mut theme = Theme::new(None, Some(&s("237")), None);
         theme.agent_icons = true;
         for width in [24, 46, 80, 120] {
             for selected in [true, false] {
-                let rendered = render_row(&theme, &item, &row, width, selected, false, None);
+                let rendered = render_row(&theme, &item, &row, width, selected, display, None);
                 assert_eq!(visible_width(&rendered) as isize, width);
             }
         }
-        let rendered = render_row(&theme, &item, &row, 80, true, false, None);
+        let rendered = render_row(&theme, &item, &row, 80, true, display, None);
         assert!(strip_ansi(&rendered).starts_with("▌ \u{e1a1} "));
         assert!(strip_ansi(&rendered).contains("@helper"));
         assert!(rendered.contains("\x1b[4m"));
         theme.agent_icons = false;
-        let plain = strip_ansi(&render_row(&theme, &item, &row, 80, false, false, None));
+        let plain = strip_ansi(&render_row(&theme, &item, &row, 80, false, display, None));
         assert!(!plain.contains('\u{e1a1}'));
         assert!(plain.contains("@helper"));
     }
 
     #[test]
     fn leading_logo_replaces_vendor_label_even_on_narrow_rows() {
+        let display = RowDisplay::default();
+        let row = row(BTreeMap::new());
         let mut theme = Theme::new(None, None, None);
         theme.agent_icons = true;
         for agent in ["codex", "claude", "pi", "grok", "kimi", "unrecognised"] {
             let item = agent_item(agent, None);
             for width in [24, 46, 80] {
-                let plain = strip_ansi(&render_row(&theme, &item, &row(BTreeMap::new()), width, false, false, None));
+                let plain = strip_ansi(&render_row(&theme, &item, &row, width, false, display, None));
                 assert_eq!(visible_width(&plain) as isize, width);
                 if let Some(logo) = logo_for(Some(agent)) {
                     assert!(plain.starts_with(&format!("  {} ", logo)), "{:?}", plain);
@@ -248,6 +251,6 @@ mod tests {
         }
         theme.agent_icons = false;
         let item = agent_item("codex", None);
-        assert!(strip_ansi(&render_row(&theme, &item, &row(BTreeMap::new()), 80, false, false, None)).contains("codex"));
+        assert!(strip_ansi(&render_row(&theme, &item, &row, 80, false, display, None)).contains("codex"));
     }
 }
